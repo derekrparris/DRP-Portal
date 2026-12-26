@@ -5,12 +5,14 @@ remote desktop client for macOS Screen Sharing, with Tailscale built in.
 
 ## Status
 
-**Phase 1 — RFB core + CLI harness (in progress).** The Rust protocol core
-speaks RFB 3.3/3.7/3.8 with VNC-DES, Apple DH (type 30) and Apple SRP-6a
-(types 33/36) authentication, decodes Raw/CopyRect/Hextile/ZRLE/zlib frames
-into a dirty-tile framebuffer, and ships a headless `drp` CLI (`probe`,
-`capture`, `bench`). The iOS app is still the Phase 0 placeholder. See
-[`docs/plan.md`](docs/plan.md) for the full roadmap.
+**Phase 2 — iOS app MVP (in progress).** The Rust core speaks RFB 3.3/3.7/3.8
+with VNC-DES, Apple DH (type 30) and Apple RSA-SRP (type 33) authentication,
+decodes Raw/CopyRect/Hextile/ZRLE/zlib frames into a dirty-tile framebuffer,
+and is exposed to Swift through UniFFI. The SwiftUI app has a host library
+(SwiftData + Keychain), add-host flow, a Metal framebuffer renderer, and
+touch input (tap/drag/two-finger scroll/right-click). Tailscale, Apple High
+Performance mode and media streaming land in later phases. See
+[`docs/plan.md`](docs/plan.md).
 
 ## What it will do
 

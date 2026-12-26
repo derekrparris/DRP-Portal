@@ -19,6 +19,7 @@ struct SessionScreen: View {
             case .streaming:
                 MetalCanvasView(model: model)
                     .ignoresSafeArea()
+                    .overlay { RemoteInputView(model: model).ignoresSafeArea() }
                     .overlay(alignment: .bottom) { toolbar }
             case .failed(let message):
                 VStack(spacing: 12) {
