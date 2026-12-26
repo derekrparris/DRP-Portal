@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+import SwiftData
+import SwiftUI
+
+/// The host library: the app's root screen.
+struct HostsView: View {
+    @Environment(\.modelContext) private var context
+    @Query(sort: \Host.lastConnectedAt, order: .reverse) private var hosts: [Host]
+    @State private var showingAdd = false
+    @State private var editingHost: Host?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if hosts.isEmpty {
+                    emptyState
+                } else {
+                    List {
+                        ForEach(hosts) { host in
+                            NavigationLink {
+                                SessionScreen(host: host)
+                            } label: {
+                                HostRow(host: host)
+                            }
+                            .swipeActions {
+                                Button("Delete", role: .destructive) {
+                                    Keychain.delete(for: host.id)
+                                    context.delete(host)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("DRP Portal")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showingAdd = true
+                    } label: {
+                        Label("Add Mac", systemImage: "plus")
+                    }
+                }
+            }
+            .sheet(isPresented: $showingAdd) {
+                AddHostSheet()
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No Macs yet", systemImage: "rectangle.connected.to.line.below")
+        } description: {
+            Text("Turn on Screen Sharing on your Mac (System Settings → General → Sharing), then add it here.")
+        } actions: {
+            Button("Add your first Mac") { showingAdd = true }
+                .buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+private struct HostRow: View {
+    let host: Host
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(host.name).font(.headline)
+            Text("\(host.address):\(host.port)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+        }
+    }
+}

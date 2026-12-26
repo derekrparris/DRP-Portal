@@ -6,6 +6,7 @@
 //!   capture <host> [--port 5900] [--user U] [--password P] [--frames N] [--out FILE]
 //!           connect, decode N framebuffer updates, optionally write the last frame as PPM
 //!   bench   <host> ...                                      decode throughput over N frames
+//!   record  <host> ... [--out FILE]                         sanitized JSONL trace of session events
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -127,6 +128,63 @@ async fn main() -> ExitCode {
     );
 
     if args.command == "probe" {
+        let _ = session.disconnect().await;
+        return ExitCode::SUCCESS;
+    }
+
+    if args.command == "record" {
+        let path = args.out.clone().unwrap_or_else(|| "drp-trace.jsonl".into());
+        let mut file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("could not create {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        use std::io::Write;
+        let mut seq = 0u64;
+        let mut frames = 0usize;
+        while frames < args.frames {
+            match session.poll_once().await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("session error: {e}");
+                    break;
+                }
+            }
+            for ev in session.take_events() {
+                seq += 1;
+                let line = match &ev {
+                    SessionEvent::Frame => {
+                        frames += 1;
+                        format!(
+                            "{{\"seq\":{seq},\"kind\":\"frame\",\"w\":{},\"h\":{}}}",
+                            session.framebuffer.width(),
+                            session.framebuffer.height()
+                        )
+                    }
+                    SessionEvent::Message { kind, bytes } => {
+                        format!("{{\"seq\":{seq},\"kind\":\"message\",\"name\":\"{kind}\",\"bytes\":{bytes}}}")
+                    }
+                    SessionEvent::Resize(w, h) => {
+                        format!("{{\"seq\":{seq},\"kind\":\"resize\",\"w\":{w},\"h\":{h}}}")
+                    }
+                    SessionEvent::Bell => format!("{{\"seq\":{seq},\"kind\":\"bell\"}}"),
+                    SessionEvent::Clipboard(_) => {
+                        format!("{{\"seq\":{seq},\"kind\":\"clipboard\",\"redacted\":true}}")
+                    }
+                    SessionEvent::State(s) => {
+                        format!("{{\"seq\":{seq},\"kind\":\"state\",\"state\":\"{}\"}}", s.name())
+                    }
+                    SessionEvent::Info(_) => {
+                        format!("{{\"seq\":{seq},\"kind\":\"info\",\"redacted\":true}}")
+                    }
+                };
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        println!("wrote {path} ({seq} events, {frames} frames)");
         let _ = session.disconnect().await;
         return ExitCode::SUCCESS;
     }

@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+import DRPFFI
+import Foundation
+import Observation
+
+/// Observable bridge between SwiftUI and the Rust `PortalSession`.
+@MainActor
+@Observable
+final class PortalSessionModel {
+    enum Phase: Equatable {
+        case idle
+        case connecting
+        case streaming
+        case failed(String)
+        case closed
+    }
+
+    private(set) var phase: Phase = .idle
+    private(set) var desktopName: String = ""
+    private(set) var desktopWidth: Int = 0
+    private(set) var desktopHeight: Int = 0
+    private(set) var authMethod: String = ""
+    private(set) var lastError: String?
+
+    /// Dirty tiles waiting for the renderer to upload. The renderer drains this
+    /// from the main thread; the storage is nonisolated so the Metal delegate
+    /// can read it without hopping actors.
+    @ObservationIgnored nonisolated(unsafe) var pendingTiles: [TileUpdateFfi] = []
+    @ObservationIgnored nonisolated(unsafe) var onTiles: (() -> Void)?
+
+    private var session: PortalSession?
+    private var listener: Listener?
+
+    func connect(host: Host, password: String) {
+        disconnect()
+        phase = .connecting
+        lastError = nil
+
+        let options = ConnectOptionsFfi(
+            host: host.address,
+            port: UInt16(host.port),
+            username: host.username,
+            password: password,
+            authMode: Self.authMode(host.authMode),
+            transport: .direct,
+            quality: Self.quality(host.quality)
+        )
+        let listener = Listener { [weak self] event in
+            Task { @MainActor in self?.handle(event) }
+        }
+        self.listener = listener
+        self.session = PortalSession.connect(options: options, listener: listener)
+    }
+
+    func disconnect() {
+        session?.disconnect()
+        session = nil
+        listener = nil
+        phase = .closed
+    }
+
+    func sendKey(down: Bool, keysym: UInt32) {
+        session?.keyEvent(down: down, keysym: keysym)
+    }
+
+    func sendPointer(buttons: UInt8, x: UInt16, y: UInt16) {
+        session?.pointerEvent(buttons: buttons, x: x, y: y)
+    }
+
+    func sendCutText(_ text: String) {
+        session?.clientCutText(text: text)
+    }
+
+    func requestRefresh() {
+        session?.requestRefresh()
+    }
+
+    private func handle(_ event: SessionEventFfi) {
+        switch event {
+        case .state(let state):
+            switch state {
+            case .streaming:
+                phase = .streaming
+            case .closed:
+                if phase != .failed("") { phase = .closed }
+            case .connecting, .authenticating, .negotiating, .resolving, .reconnecting:
+                phase = .connecting
+            case .idle:
+                phase = .idle
+            }
+        case .info(let info):
+            desktopName = info.desktopName
+            desktopWidth = Int(info.width)
+            desktopHeight = Int(info.height)
+            authMethod = info.authMethod
+        case .tiles(let tiles, let width, let height):
+            desktopWidth = Int(width)
+            desktopHeight = Int(height)
+            pendingTiles.append(contentsOf: tiles)
+            onTiles?()
+        case .resize(let width, let height):
+            desktopWidth = Int(width)
+            desktopHeight = Int(height)
+        case .bell, .clipboard:
+            break
+        case .error(let message):
+            lastError = message
+            phase = .failed(message)
+        }
+    }
+
+    private static func authMode(_ choice: AuthModeChoice) -> AuthMode {
+        switch choice {
+        case .auto: .auto
+        case .account: .account
+        case .vncPassword: .vncPassword
+        }
+    }
+
+    private static func quality(_ choice: QualityChoice) -> QualityPreset {
+        switch choice {
+        case .highPerformance: .highPerformance
+        case .balanced: .balanced
+        case .lowBandwidth: .lowBandwidth
+        }
+    }
+}
+
+/// Adapter from the UniFFI callback protocol to a closure.
+final class Listener: SessionListener, @unchecked Sendable {
+    private let handler: (SessionEventFfi) -> Void
+    init(_ handler: @escaping (SessionEventFfi) -> Void) { self.handler = handler }
+    func onEvent(event: SessionEventFfi) { handler(event) }
+}

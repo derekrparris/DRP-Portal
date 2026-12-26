@@ -1,0 +1,5 @@
+[bindings.swift]
+module_name = "DRPFFI"
+ffi_module_name = "DRPFFIFFI"
+cdylib_name = "drp_ffi"
+generate_swift_async = true

@@ -124,6 +124,8 @@ pub enum SessionEvent {
     Clipboard(String),
     /// The server asked for a desktop resize.
     Resize(u16, u16),
+    /// Sanitized trace of a decoded server message (kind + byte count, no payload).
+    Message { kind: &'static str, bytes: usize },
 }
 
 /// A connected RFB session.
@@ -498,9 +500,15 @@ impl Session {
             messages::s2c::FRAMEBUFFER_UPDATE => {
                 let _pad = self.read_u8().await?;
                 let count = self.read_u16().await?;
+                let before = self.framebuffer.width() * self.framebuffer.height();
                 for _ in 0..count {
                     self.handle_rect().await?;
                 }
+                let _ = before;
+                self.events.push(SessionEvent::Message {
+                    kind: "framebuffer-update",
+                    bytes: count as usize,
+                });
                 self.events.push(SessionEvent::Frame);
             }
             messages::s2c::SET_COLOUR_MAP_ENTRIES => {

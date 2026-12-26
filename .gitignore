@@ -90,6 +90,7 @@ go.work.sum
 # ─────────────────────────────────────────────────────────────────────────────
 # UniFFI-generated Swift bindings + C headers (regenerate via scripts/gen-bindings.sh)
 apple/Packages/DRPFFI/Sources/DRPFFI/Generated/
+apple/Packages/DRPFFI/Sources/DRPFFIFFI/include/DRPFFIFFI.h
 rust/drp-ffi/src/drp_ffi.udl
 # Built xcframeworks (regenerate via scripts/build-*.sh)
 apple/Packages/DRPFFI/Binaries/*.xcframework/

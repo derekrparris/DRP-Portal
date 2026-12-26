@@ -8,7 +8,12 @@ repository.workspace = true
 rust-version.workspace = true
 description = "UniFFI surface for DRP Portal"
 
+[lib]
+crate-type = ["staticlib", "lib"]
+
 [dependencies]
 drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
 drp-session = { path = "../drp-session", version = "0.1.0" }
 thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
