@@ -1,0 +1,20 @@
+[package]
+name = "drp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Headless harness for DRP Portal: probe, capture, record, bench"
+
+[[bin]]
+name = "drp"
+path = "src/main.rs"
+
+[dependencies]
+drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
+drp-session = { path = "../drp-session", version = "0.1.0" }
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true

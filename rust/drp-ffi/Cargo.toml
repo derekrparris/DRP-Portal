@@ -1,0 +1,14 @@
+[package]
+name = "drp-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "UniFFI surface for DRP Portal"
+
+[dependencies]
+drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
+drp-session = { path = "../drp-session", version = "0.1.0" }
+thiserror.workspace = true

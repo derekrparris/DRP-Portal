@@ -1,0 +1,19 @@
+DRP Portal
+Copyright 2026 Derek R. Parris
+
+This product includes software developed at:
+
+  - Tailscale Inc. (libtailscale, https://github.com/tailscale/libtailscale)
+    Licensed under the BSD 3-Clause License.
+  - Indiagram LLC (tunnelless, https://github.com/indiagrams/tunnelless)
+    Licensed under the MIT License. Used as a reference for the libtailscale
+    xcframework build and validation pipeline.
+  - The UniFFI project (https://github.com/mozilla/uniffi-rs)
+    Generated bindings are licensed under the Mozilla Public License 2.0.
+  - The Rust crate ecosystem; see Cargo.lock and THIRD_PARTY_NOTICES.md
+    for the full list of dependencies and their licenses.
+
+DRP Portal is an independent clean-room implementation. It contains no code
+from GPL, AGPL, or source-available non-commercial projects. The Apple Screen
+Sharing High Performance protocol behaviour was derived from public protocol
+documentation and packet captures; see docs/provenance.md.

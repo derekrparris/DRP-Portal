@@ -1,0 +1,28 @@
+[package]
+name = "drp-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "DRP Portal RFB / Apple Screen Sharing protocol core (pure, no I/O)"
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+ecb.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+hmac.workspace = true
+pbkdf2.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+num-integer.workspace = true
+flate2.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex-literal = "1"

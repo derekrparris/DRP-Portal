@@ -1,2 +1,50 @@
-# DRP-Portal
-Control your Mac from your iOS device
+# DRP Portal
+
+Control your Mac from your iPhone or iPad — a native, open-source (Apache-2.0)
+remote desktop client for macOS Screen Sharing, with Tailscale built in.
+
+## Status
+
+**Phase 0 — Foundation.** The Rust protocol workspace, XcodeGen project, and
+CI are in place. See [`docs/plan.md`](docs/plan.md) for the full roadmap.
+
+## What it will do
+
+- View and control a Mac from iPhone or iPad (pointer, keyboard, trackpad
+  gestures, clipboard, multi-display, dynamic resolution).
+- Speak both standard RFB (VNC compatibility mode) and Apple's Screen Sharing
+  **High Performance** mode (HEVC video + audio over SRTP/UDP).
+- Reach your Mac from anywhere through an **embedded Tailscale node** — no
+  VPN profile, no NetworkExtension, no account of ours.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `docs/plan.md` | The implementation plan |
+| `docs/adr/` | Architecture decision records |
+| `docs/provenance.md` | Third-party references consulted (clean-room log) |
+| `rust/` | `drp-protocol`, `drp-session`, `drp-tailscale`, `drp-ffi`, `drp-cli` |
+| `apple/` | SwiftUI app (XcodeGen `project.yml`), local SwiftPM packages |
+| `scripts/` | Build and validation scripts |
+| `vendor/` | Pinned third-party sources (libtailscale) |
+
+## Development
+
+```sh
+# Rust
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cargo test --workspace --manifest-path rust/Cargo.toml
+cargo clippy --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
+cargo deny check --manifest-path rust/Cargo.toml
+
+# Apple
+brew install xcodegen
+cd apple && xcodegen generate
+xcodebuild -project DRPPortal.xcodeproj -scheme DRPPortal \
+  -destination 'generic/platform=iOS Simulator' build CODE_SIGNING_ALLOWED=NO
+```
+
+## License
+
+Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
