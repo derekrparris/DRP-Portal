@@ -5,8 +5,12 @@ remote desktop client for macOS Screen Sharing, with Tailscale built in.
 
 ## Status
 
-**Phase 0 — Foundation.** The Rust protocol workspace, XcodeGen project, and
-CI are in place. See [`docs/plan.md`](docs/plan.md) for the full roadmap.
+**Phase 1 — RFB core + CLI harness (in progress).** The Rust protocol core
+speaks RFB 3.3/3.7/3.8 with VNC-DES, Apple DH (type 30) and Apple SRP-6a
+(types 33/36) authentication, decodes Raw/CopyRect/Hextile/ZRLE/zlib frames
+into a dirty-tile framebuffer, and ships a headless `drp` CLI (`probe`,
+`capture`, `bench`). The iOS app is still the Phase 0 placeholder. See
+[`docs/plan.md`](docs/plan.md) for the full roadmap.
 
 ## What it will do
 
@@ -37,6 +41,10 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cargo test --workspace --manifest-path rust/Cargo.toml
 cargo clippy --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
 cargo deny check --manifest-path rust/Cargo.toml
+
+# Headless harness (Phase 1)
+cargo run -p drp-cli -- probe 192.168.1.20 --user derek --password '…'
+cargo run -p drp-cli -- capture 192.168.1.20 --user derek --password '…' --frames 30 --out frame.ppm
 
 # Apple
 brew install xcodegen

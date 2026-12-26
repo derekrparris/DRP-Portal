@@ -18,3 +18,4 @@ drp-session = { path = "../drp-session", version = "0.1.0" }
 thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true
+tokio.workspace = true

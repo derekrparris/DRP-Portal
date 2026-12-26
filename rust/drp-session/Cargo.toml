@@ -12,3 +12,7 @@ description = "DRP Portal session state machine and transports"
 drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
 thiserror.workspace = true
 log.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
