@@ -3,5 +3,8 @@
 //! High Performance extension. Pure — no I/O, no sockets, no clocks.
 
 pub mod auth;
+pub mod encodings;
+pub mod framebuffer;
 pub mod handshake;
+pub mod messages;
 pub mod wire;

@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Framebuffer encoding decoders: Raw, CopyRect, Hextile, ZRLE, zlib (0x06),
+//! and the cursor pseudo-encodings.
+//!
+//! All decoders write into a [`Framebuffer`] and mark the touched tiles dirty.
+//! ZRLE and zlib share one persistent zlib stream per connection.
+
+use std::collections::VecDeque;
+
+use flate2::{Decompress, FlushDecompress, Status};
+
+use crate::framebuffer::{Framebuffer, Rect};
+use crate::handshake::PixelFormat;
+use crate::wire::{Reader, Result, WireError};
+
+/// Maximum decompressed bytes we will accept for a single rectangle.
+const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
+
+/// A persistent zlib stream shared across ZRLE / zlib rectangles.
+///
+/// The decompressor state (sliding window) persists for the whole connection.
+/// Each rectangle supplies its own payload; `begin` resets the per-call cursor.
+pub struct ZlibStream {
+    decompress: Decompress,
+    out: VecDeque<u8>,
+    input: Vec<u8>,
+    consumed: usize,
+}
+
+impl Default for ZlibStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZlibStream {
+    pub fn new() -> Self {
+        Self {
+            decompress: Decompress::new(true),
+            out: VecDeque::new(),
+            input: Vec::new(),
+            consumed: 0,
+        }
+    }
+
+    /// Start decoding a new rectangle payload.
+    pub fn begin(&mut self, payload: &[u8]) {
+        self.input.clear();
+        self.input.extend_from_slice(payload);
+        self.consumed = 0;
+    }
+
+    /// Bytes of the current payload consumed so far.
+    pub fn consumed(&self) -> usize {
+        self.consumed
+    }
+
+    /// Pull from the current payload until at least `n` decompressed bytes
+    /// are buffered.
+    fn ensure(&mut self, n: usize) -> Result<()> {
+        let mut scratch = vec![0u8; 64 * 1024];
+        while self.out.len() < n {
+            let before_in = self.decompress.total_in();
+            let before_out = self.decompress.total_out();
+            let status = self
+                .decompress
+                .decompress(
+                    &self.input[self.consumed..],
+                    &mut scratch,
+                    FlushDecompress::None,
+                )
+                .map_err(|e| WireError::Invalid(format!("zlib: {e}")))?;
+            let produced = (self.decompress.total_out() - before_out) as usize;
+            self.out.extend(&scratch[..produced]);
+            self.consumed = self.decompress.total_in() as usize;
+            if self.out.len() > MAX_DECOMPRESSED {
+                return Err(WireError::Invalid("zlib expansion limit exceeded".into()));
+            }
+            if produced == 0 && self.decompress.total_in() == before_in {
+                return match status {
+                    Status::StreamEnd => Err(WireError::Invalid(
+                        "zlib stream ended before data was complete".into(),
+                    )),
+                    _ => Err(WireError::UnexpectedEof {
+                        need: n - self.out.len(),
+                        have: 0,
+                    }),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, n: usize) -> Result<Vec<u8>> {
+        self.ensure(n)?;
+        Ok(self.out.drain(..n).collect())
+    }
+
+    fn take_u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+}
+
+/// Decode a Raw rectangle: `w * h` pixels in the negotiated pixel format.
+pub fn decode_raw(fb: &mut Framebuffer, pf: &PixelFormat, rect: Rect, data: &[u8]) -> Result<()> {
+    let bpp = pf.bytes_per_pixel();
+    let needed = rect.width * rect.height * bpp;
+    if data.len() < needed {
+        return Err(WireError::UnexpectedEof {
+            need: needed,
+            have: data.len(),
+        });
+    }
+    let mut bgra = vec![0u8; rect.width * rect.height * 4];
+    for i in 0..rect.width * rect.height {
+        let px = &data[i * bpp..(i + 1) * bpp];
+        let (r, g, b) = pixel_to_rgb(pf, px);
+        bgra[i * 4] = b;
+        bgra[i * 4 + 1] = g;
+        bgra[i * 4 + 2] = r;
+        bgra[i * 4 + 3] = 255;
+    }
+    fb.put_rect(rect.x, rect.y, rect.width, rect.height, &bgra);
+    fb.mark_dirty(rect);
+    Ok(())
+}
+
+/// Scale a channel value from `0..=max` to `0..=255`.
+#[inline]
+fn scale(v: u32, max: u16) -> u8 {
+    if max == 0 {
+        return 0;
+    }
+    ((v * 255) / max as u32) as u8
+}
+
+/// Convert a wire pixel in `pf` to (r, g, b).
+#[inline]
+pub fn pixel_to_rgb(pf: &PixelFormat, px: &[u8]) -> (u8, u8, u8) {
+    match pf.bits_per_pixel {
+        32 => {
+            let v = if pf.big_endian {
+                u32::from_be_bytes([px[0], px[1], px[2], px[3]])
+            } else {
+                u32::from_le_bytes([px[0], px[1], px[2], px[3]])
+            };
+            let r = scale((v >> pf.red_shift) & pf.red_max as u32, pf.red_max);
+            let g = scale((v >> pf.green_shift) & pf.green_max as u32, pf.green_max);
+            let b = scale((v >> pf.blue_shift) & pf.blue_max as u32, pf.blue_max);
+            (r, g, b)
+        }
+        16 => {
+            let v = if pf.big_endian {
+                u16::from_be_bytes([px[0], px[1]])
+            } else {
+                u16::from_le_bytes([px[0], px[1]])
+            } as u32;
+            let r = scale((v >> pf.red_shift) & pf.red_max as u32, pf.red_max);
+            let g = scale((v >> pf.green_shift) & pf.green_max as u32, pf.green_max);
+            let b = scale((v >> pf.blue_shift) & pf.blue_max as u32, pf.blue_max);
+            (r, g, b)
+        }
+        _ => (0, 0, 0),
+    }
+}
+
+/// Decode a CopyRect rectangle: `src_x || src_y` in the payload.
+pub fn decode_copy_rect(fb: &mut Framebuffer, rect: Rect, payload: &mut Reader<'_>) -> Result<()> {
+    let src_x = payload.u16()? as usize;
+    let src_y = payload.u16()? as usize;
+    fb.copy_rect(src_x, src_y, rect.x, rect.y, rect.width, rect.height);
+    fb.mark_dirty(rect);
+    Ok(())
+}
+
+/// Decode a Hextile rectangle.
+pub fn decode_hextile(
+    fb: &mut Framebuffer,
+    pf: &PixelFormat,
+    rect: Rect,
+    payload: &mut Reader<'_>,
+) -> Result<()> {
+    let bpp = pf.bytes_per_pixel();
+    let mut bg = [0u8; 4];
+    let mut fg = [0u8; 4];
+    let mut y = 0;
+    while y < rect.height {
+        let th = 16.min(rect.height - y);
+        let mut x = 0;
+        while x < rect.width {
+            let tw = 16.min(rect.width - x);
+            let sub = payload.u8()?;
+            if sub & 0x01 != 0 {
+                // Raw tile: tw * th pixels.
+                let n = tw * th * bpp;
+                let data = payload.bytes(n)?;
+                let mut bgra = vec![0u8; tw * th * 4];
+                for i in 0..tw * th {
+                    let (r, g, b) = pixel_to_rgb(pf, &data[i * bpp..(i + 1) * bpp]);
+                    bgra[i * 4] = b;
+                    bgra[i * 4 + 1] = g;
+                    bgra[i * 4 + 2] = r;
+                    bgra[i * 4 + 3] = 255;
+                }
+                fb.put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
+            } else {
+                if sub & 0x02 != 0 {
+                    let px = payload.bytes(bpp)?;
+                    let (r, g, b) = pixel_to_rgb(pf, px);
+                    bg = [b, g, r, 255];
+                }
+                if sub & 0x04 != 0 {
+                    let px = payload.bytes(bpp)?;
+                    let (r, g, b) = pixel_to_rgb(pf, px);
+                    fg = [b, g, r, 255];
+                }
+                // Fill with background.
+                let mut bgra = vec![0u8; tw * th * 4];
+                for i in 0..tw * th {
+                    bgra[i * 4..i * 4 + 4].copy_from_slice(&bg);
+                }
+                if sub & 0x08 != 0 {
+                    // AnySubrects: u8 count, then each subrect.
+                    let count = payload.u8()?;
+                    for _ in 0..count {
+                        let (sx, sy, sw, sh) = if sub & 0x10 != 0 {
+                            let xy = payload.u8()?;
+                            let wh = payload.u8()?;
+                            (
+                                (xy >> 4) as usize,
+                                (xy & 0x0f) as usize,
+                                ((wh >> 4) + 1) as usize,
+                                ((wh & 0x0f) + 1) as usize,
+                            )
+                        } else {
+                            (0, 0, tw, th)
+                        };
+                        let color = if sub & 0x20 != 0 {
+                            let px = payload.bytes(bpp)?;
+                            let (r, g, b) = pixel_to_rgb(pf, px);
+                            [b, g, r, 255]
+                        } else {
+                            fg
+                        };
+                        for row in 0..sh.min(th.saturating_sub(sy)) {
+                            for col in 0..sw.min(tw.saturating_sub(sx)) {
+                                let i = ((sy + row) * tw + sx + col) * 4;
+                                bgra[i..i + 4].copy_from_slice(&color);
+                            }
+                        }
+                    }
+                }
+                fb.put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
+            }
+            x += tw;
+        }
+        y += th;
+    }
+    fb.mark_dirty(rect);
+    Ok(())
+}
+
+/// Decode a ZRLE rectangle. The payload is a zlib stream (persistent across
+/// rectangles); the decompressed data is a sequence of 64×64 tiles.
+pub fn decode_zrle(
+    fb: &mut Framebuffer,
+    pf: &PixelFormat,
+    rect: Rect,
+    zlib: &mut ZlibStream,
+    payload: &[u8],
+) -> Result<()> {
+    let bpp = pf.bytes_per_pixel();
+    zlib.begin(payload);
+
+    let mut y = 0;
+    while y < rect.height {
+        let th = 64.min(rect.height - y);
+        let mut x = 0;
+        while x < rect.width {
+            let tw = 64.min(rect.width - x);
+            let sub = zlib.take_u8()?;
+            let mut bgra = vec![0u8; tw * th * 4];
+            match sub {
+                0 => {
+                    // Raw tile.
+                    let data = zlib.take(tw * th * bpp)?;
+                    for i in 0..tw * th {
+                        let (r, g, b) = pixel_to_rgb(pf, &data[i * bpp..(i + 1) * bpp]);
+                        bgra[i * 4] = b;
+                        bgra[i * 4 + 1] = g;
+                        bgra[i * 4 + 2] = r;
+                        bgra[i * 4 + 3] = 255;
+                    }
+                }
+                1 => {
+                    // Solid tile.
+                    let px = zlib.take(bpp)?;
+                    let (r, g, b) = pixel_to_rgb(pf, &px);
+                    for i in 0..tw * th {
+                        bgra[i * 4..i * 4 + 4].copy_from_slice(&[b, g, r, 255]);
+                    }
+                }
+                2..=16 => {
+                    // Packed palette: `sub` colors, then packed indices.
+                    let palette_len = sub as usize;
+                    let mut palette = Vec::with_capacity(palette_len);
+                    for _ in 0..palette_len {
+                        let px = zlib.take(bpp)?;
+                        let (r, g, b) = pixel_to_rgb(pf, &px);
+                        palette.push([b, g, r, 255]);
+                    }
+                    let bits = if palette_len <= 2 {
+                        1
+                    } else if palette_len <= 4 {
+                        2
+                    } else {
+                        4
+                    };
+                    let row_bytes = (tw * bits).div_ceil(8);
+                    let packed = zlib.take(row_bytes * th)?;
+                    for row in 0..th {
+                        for col in 0..tw {
+                            let bit_index = col * bits;
+                            let byte = packed[row * row_bytes + bit_index / 8];
+                            let shift = 8 - bits - (bit_index % 8);
+                            let idx = ((byte >> shift) & ((1 << bits) - 1)) as usize;
+                            let c = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
+                            let i = (row * tw + col) * 4;
+                            bgra[i..i + 4].copy_from_slice(&c);
+                        }
+                    }
+                }
+                128..=255 => {
+                    // Plain RLE: runs of (pixel, length).
+                    let run_len = (sub & 0x7f) as usize + 1;
+                    let px = zlib.take(bpp)?;
+                    let (r, g, b) = pixel_to_rgb(pf, &px);
+                    let color = [b, g, r, 255];
+                    let mut remaining = run_len;
+                    let mut pos = 0usize;
+                    while remaining > 0 {
+                        let take = remaining.min(tw * th - pos);
+                        for i in pos..pos + take {
+                            bgra[i * 4..i * 4 + 4].copy_from_slice(&color);
+                        }
+                        pos += take;
+                        remaining -= take;
+                        if remaining > 0 {
+                            let more = zlib.take_u8()?;
+                            remaining = more as usize + 1;
+                        }
+                    }
+                }
+                17..=127 => {
+                    // Palette RLE: `sub - 1` colors, then runs.
+                    let palette_len = (sub - 1) as usize;
+                    let mut palette = Vec::with_capacity(palette_len);
+                    for _ in 0..palette_len {
+                        let px = zlib.take(bpp)?;
+                        let (r, g, b) = pixel_to_rgb(pf, &px);
+                        palette.push([b, g, r, 255]);
+                    }
+                    let mut pos = 0usize;
+                    while pos < tw * th {
+                        let idx_byte = zlib.take_u8()?;
+                        let mut run = (idx_byte & 0x7f) as usize + 1;
+                        let idx = (idx_byte >> 7) as usize;
+                        let color = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
+                        while run > 0 && pos < tw * th {
+                            bgra[pos * 4..pos * 4 + 4].copy_from_slice(&color);
+                            pos += 1;
+                            run -= 1;
+                        }
+                        while run > 0 {
+                            // Continuation bytes: high bit set means another follows.
+                            let more = zlib.take_u8()?;
+                            let mut extra = (more & 0x7f) as usize + 1;
+                            while extra > 0 && pos < tw * th {
+                                bgra[pos * 4..pos * 4 + 4].copy_from_slice(&color);
+                                pos += 1;
+                                extra -= 1;
+                            }
+                            run = if more & 0x80 != 0 { extra } else { 0 };
+                        }
+                    }
+                }
+            }
+            fb.put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
+            x += tw;
+        }
+        y += th;
+    }
+    fb.mark_dirty(rect);
+    Ok(())
+}
+
+/// Decode a zlib (0x06) rectangle: 32-bit pixels compressed with a persistent
+/// zlib stream, no tile framing.
+pub fn decode_zlib(
+    fb: &mut Framebuffer,
+    pf: &PixelFormat,
+    rect: Rect,
+    zlib: &mut ZlibStream,
+    payload: &[u8],
+) -> Result<()> {
+    let bpp = pf.bytes_per_pixel();
+    let n = rect.width * rect.height * bpp;
+    zlib.begin(payload);
+    let data = zlib.take(n)?;
+    let mut bgra = vec![0u8; rect.width * rect.height * 4];
+    for i in 0..rect.width * rect.height {
+        let (r, g, b) = pixel_to_rgb(pf, &data[i * bpp..(i + 1) * bpp]);
+        bgra[i * 4] = b;
+        bgra[i * 4 + 1] = g;
+        bgra[i * 4 + 2] = r;
+        bgra[i * 4 + 3] = 255;
+    }
+    fb.put_rect(rect.x, rect.y, rect.width, rect.height, &bgra);
+    fb.mark_dirty(rect);
+    Ok(())
+}
+
+/// A decoded cursor shape (RichCursor / Apple cursor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: usize,
+    pub height: usize,
+    pub hotspot_x: usize,
+    pub hotspot_y: usize,
+    /// BGRA8888 pixels; alpha is 0 or 255 from the 1-bit mask.
+    pub bgra: Vec<u8>,
+}
+
+/// Decode a RichCursor (`-239`): pixels + 1-bit mask.
+pub fn decode_rich_cursor(
+    pf: &PixelFormat,
+    width: usize,
+    height: usize,
+    payload: &mut Reader<'_>,
+) -> Result<CursorImage> {
+    let bpp = pf.bytes_per_pixel();
+    let pixels = payload.bytes(width * height * bpp)?;
+    let mask_row = width.div_ceil(8);
+    let mask = payload.bytes(mask_row * height)?;
+    let mut bgra = vec![0u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let (r, g, b) = pixel_to_rgb(pf, &pixels[i * bpp..(i + 1) * bpp]);
+            let bit = (mask[y * mask_row + x / 8] >> (7 - (x % 8))) & 1;
+            bgra[i * 4] = b;
+            bgra[i * 4 + 1] = g;
+            bgra[i * 4 + 2] = r;
+            bgra[i * 4 + 3] = if bit != 0 { 255 } else { 0 };
+        }
+    }
+    Ok(CursorImage {
+        width,
+        height,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bgra,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framebuffer::Rect;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    fn pf32() -> PixelFormat {
+        PixelFormat::BGRA8888
+    }
+
+    fn compress(data: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn raw_bgra_passthrough() {
+        let mut fb = Framebuffer::new(4, 4);
+        // BGRA8888 little-endian: bytes are B,G,R,A.
+        let data: Vec<u8> = (0..16).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+        decode_raw(&mut fb, &pf32(), Rect::new(0, 0, 4, 4), &data).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[0, 0, 0, 255]);
+        assert_eq!(&fb.pixels()[4..8], &[1, 0, 0, 255]);
+        assert!(fb.has_dirty());
+    }
+
+    #[test]
+    fn raw_rgb565_converts() {
+        let mut fb = Framebuffer::new(2, 1);
+        // RGB565 red = 0xF800 little-endian -> 00 F8
+        let data = [0x00u8, 0xF8, 0x1F, 0x00]; // red, blue
+        decode_raw(&mut fb, &PixelFormat::RGB565, Rect::new(0, 0, 2, 1), &data).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[0, 0, 255, 255]); // B=0,G=0,R=255
+        assert_eq!(&fb.pixels()[4..8], &[255, 0, 0, 255]); // B=255
+    }
+
+    #[test]
+    fn copy_rect_copies_pixels() {
+        let mut fb = Framebuffer::new(4, 4);
+        fb.put_pixel(0, 0, [9, 9, 9, 255]);
+        let payload = [0u8, 0, 0, 0];
+        let mut r = Reader::new(&payload);
+        decode_copy_rect(&mut fb, Rect::new(2, 2, 1, 1), &mut r).unwrap();
+        assert_eq!(
+            &fb.pixels()[((2 * 4) + 2) * 4..((2 * 4) + 2) * 4 + 4],
+            &[9, 9, 9, 255]
+        );
+    }
+
+    #[test]
+    fn hextile_solid_tile() {
+        let mut fb = Framebuffer::new(16, 16);
+        // subencoding 0x02 (background specified), then one BGRA pixel.
+        let payload = [0x02u8, 10, 20, 30, 255];
+        let mut r = Reader::new(&payload);
+        decode_hextile(&mut fb, &pf32(), Rect::new(0, 0, 16, 16), &mut r).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[10, 20, 30, 255]);
+        assert_eq!(
+            &fb.pixels()[15 * 16 * 4..15 * 16 * 4 + 4],
+            &[10, 20, 30, 255]
+        );
+    }
+
+    #[test]
+    fn hextile_raw_tile() {
+        let mut fb = Framebuffer::new(2, 2);
+        let mut payload = vec![0x01u8];
+        payload.extend_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
+        let mut r = Reader::new(&payload);
+        decode_hextile(&mut fb, &pf32(), Rect::new(0, 0, 2, 2), &mut r).unwrap();
+        assert_eq!(&fb.pixels()[12..16], &[10, 11, 12, 255]);
+    }
+
+    #[test]
+    fn zrle_solid_tile() {
+        let mut fb = Framebuffer::new(64, 64);
+        let mut raw = vec![1u8]; // solid
+        raw.extend_from_slice(&[5, 6, 7, 255]);
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(
+            &mut fb,
+            &pf32(),
+            Rect::new(0, 0, 64, 64),
+            &mut z,
+            &compressed,
+        )
+        .unwrap();
+        assert_eq!(&fb.pixels()[..4], &[5, 6, 7, 255]);
+        assert_eq!(&fb.pixels()[63 * 64 * 4..63 * 64 * 4 + 4], &[5, 6, 7, 255]);
+    }
+
+    #[test]
+    fn zrle_raw_tile() {
+        let mut fb = Framebuffer::new(2, 2);
+        let mut raw = vec![0u8]; // raw tile
+        for i in 0..4u8 {
+            raw.extend_from_slice(&[i, i, i, 255]);
+        }
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 2, 2), &mut z, &compressed).unwrap();
+        assert_eq!(&fb.pixels()[12..16], &[3, 3, 3, 255]);
+    }
+
+    #[test]
+    fn zrle_packed_palette() {
+        let mut fb = Framebuffer::new(4, 1);
+        let mut raw = vec![2u8]; // 2-color palette
+        raw.extend_from_slice(&[0, 0, 0, 255]); // color 0
+        raw.extend_from_slice(&[255, 255, 255, 255]); // color 1
+        raw.push(0b0101_0000); // indices: 0,1,0,1
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 4, 1), &mut z, &compressed).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[0, 0, 0, 255]);
+        assert_eq!(&fb.pixels()[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&fb.pixels()[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&fb.pixels()[12..16], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn zrle_plain_rle() {
+        let mut fb = Framebuffer::new(4, 1);
+        // sub = 128 | (run_len - 1) => run of 4
+        let mut raw = vec![128u8 + 3];
+        raw.extend_from_slice(&[9, 8, 7, 255]);
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 4, 1), &mut z, &compressed).unwrap();
+        for i in 0..4 {
+            assert_eq!(&fb.pixels()[i * 4..i * 4 + 4], &[9, 8, 7, 255]);
+        }
+    }
+
+    #[test]
+    fn zrle_persistent_stream_across_rects() {
+        let mut fb = Framebuffer::new(2, 2);
+        let mut z = ZlibStream::new();
+
+        // One continuous zlib stream, sync-flushed after each rectangle.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut raw1 = vec![1u8];
+        raw1.extend_from_slice(&[1, 1, 1, 255]);
+        enc.write_all(&raw1).unwrap();
+        enc.flush().unwrap();
+        let chunk1 = enc.get_ref().clone();
+
+        let mut raw2 = vec![1u8];
+        raw2.extend_from_slice(&[3, 3, 3, 255]);
+        enc.write_all(&raw2).unwrap();
+        let chunk2_full = enc.finish().unwrap();
+        let chunk2 = &chunk2_full[chunk1.len()..];
+
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 2, 2), &mut z, &chunk1).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[1, 1, 1, 255]);
+
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 2, 2), &mut z, chunk2).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[3, 3, 3, 255]);
+    }
+
+    #[test]
+    fn zlib_rect_decodes() {
+        let mut fb = Framebuffer::new(2, 1);
+        let raw = [1u8, 2, 3, 255, 4, 5, 6, 255];
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zlib(&mut fb, &pf32(), Rect::new(0, 0, 2, 1), &mut z, &compressed).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[1, 2, 3, 255]);
+        assert_eq!(&fb.pixels()[4..8], &[4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn rich_cursor_mask_sets_alpha() {
+        let mut payload = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        payload.push(0b1000_0000); // first pixel opaque, second transparent
+        let mut r = Reader::new(&payload);
+        let c = decode_rich_cursor(&pf32(), 2, 1, &mut r).unwrap();
+        assert_eq!(c.bgra[3], 255);
+        assert_eq!(c.bgra[7], 0);
+        assert_eq!(&c.bgra[..3], &[10, 20, 30]);
+    }
+}
