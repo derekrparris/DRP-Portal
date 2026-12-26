@@ -125,7 +125,10 @@ pub enum SessionEvent {
     /// The server asked for a desktop resize.
     Resize(u16, u16),
     /// Sanitized trace of a decoded server message (kind + byte count, no payload).
-    Message { kind: &'static str, bytes: usize },
+    Message {
+        kind: &'static str,
+        bytes: usize,
+    },
 }
 
 /// A connected RFB session.

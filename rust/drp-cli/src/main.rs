@@ -165,7 +165,9 @@ async fn main() -> ExitCode {
                         )
                     }
                     SessionEvent::Message { kind, bytes } => {
-                        format!("{{\"seq\":{seq},\"kind\":\"message\",\"name\":\"{kind}\",\"bytes\":{bytes}}}")
+                        format!(
+                            "{{\"seq\":{seq},\"kind\":\"message\",\"name\":\"{kind}\",\"bytes\":{bytes}}}"
+                        )
                     }
                     SessionEvent::Resize(w, h) => {
                         format!("{{\"seq\":{seq},\"kind\":\"resize\",\"w\":{w},\"h\":{h}}}")
@@ -175,7 +177,10 @@ async fn main() -> ExitCode {
                         format!("{{\"seq\":{seq},\"kind\":\"clipboard\",\"redacted\":true}}")
                     }
                     SessionEvent::State(s) => {
-                        format!("{{\"seq\":{seq},\"kind\":\"state\",\"state\":\"{}\"}}", s.name())
+                        format!(
+                            "{{\"seq\":{seq},\"kind\":\"state\",\"state\":\"{}\"}}",
+                            s.name()
+                        )
                     }
                     SessionEvent::Info(_) => {
                         format!("{{\"seq\":{seq},\"kind\":\"info\",\"redacted\":true}}")

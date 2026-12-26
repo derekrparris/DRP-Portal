@@ -101,13 +101,28 @@ pub struct TileUpdateFfi {
 /// Events delivered to Swift.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum SessionEventFfi {
-    State { state: SessionStateFfi },
-    Info { info: SessionInfoFfi },
-    Tiles { tiles: Vec<TileUpdateFfi>, width: u32, height: u32 },
+    State {
+        state: SessionStateFfi,
+    },
+    Info {
+        info: SessionInfoFfi,
+    },
+    Tiles {
+        tiles: Vec<TileUpdateFfi>,
+        width: u32,
+        height: u32,
+    },
     Bell,
-    Clipboard { text: String },
-    Resize { width: u16, height: u16 },
-    Error { message: String },
+    Clipboard {
+        text: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// Callback interface implemented in Swift.
@@ -134,10 +149,7 @@ pub struct PortalSession {
 impl PortalSession {
     /// Connect and start streaming. Events arrive on `listener`.
     #[uniffi::constructor]
-    pub fn connect(
-        options: ConnectOptionsFfi,
-        listener: Box<dyn SessionListener>,
-    ) -> Arc<Self> {
+    pub fn connect(options: ConnectOptionsFfi, listener: Box<dyn SessionListener>) -> Arc<Self> {
         let listener: Arc<dyn SessionListener> = Arc::from(listener);
         let (tx, rx) = channel::<Command>();
         let session = Arc::new(Self { commands: tx });
@@ -186,7 +198,10 @@ fn to_connect_options(o: &ConnectOptionsFfi) -> ConnectOptions {
     ConnectOptions {
         host: o.host.clone(),
         port: o.port,
-        credentials: Credentials { username: o.username.clone(), password: o.password.clone() },
+        credentials: Credentials {
+            username: o.username.clone(),
+            password: o.password.clone(),
+        },
         auth_preference,
         transport,
         ..ConnectOptions::default()
@@ -211,13 +226,19 @@ async fn run_session(
     rx: Receiver<Command>,
     listener: Arc<dyn SessionListener>,
 ) {
-    listener.on_event(SessionEventFfi::State { state: SessionStateFfi::Connecting });
+    listener.on_event(SessionEventFfi::State {
+        state: SessionStateFfi::Connecting,
+    });
     let opts = to_connect_options(&options);
     let mut session = match Session::connect(&opts).await {
         Ok(s) => s,
         Err(e) => {
-            listener.on_event(SessionEventFfi::Error { message: e.to_string() });
-            listener.on_event(SessionEventFfi::State { state: SessionStateFfi::Closed });
+            listener.on_event(SessionEventFfi::Error {
+                message: e.to_string(),
+            });
+            listener.on_event(SessionEventFfi::State {
+                state: SessionStateFfi::Closed,
+            });
             return;
         }
     };
@@ -233,7 +254,9 @@ async fn run_session(
             },
         });
     }
-    listener.on_event(SessionEventFfi::State { state: SessionStateFfi::Streaming });
+    listener.on_event(SessionEventFfi::State {
+        state: SessionStateFfi::Streaming,
+    });
 
     loop {
         // Drain queued commands without blocking the message loop.
@@ -253,7 +276,9 @@ async fn run_session(
                 }
                 Command::Disconnect => {
                     let _ = session.disconnect().await;
-                    listener.on_event(SessionEventFfi::State { state: SessionStateFfi::Closed });
+                    listener.on_event(SessionEventFfi::State {
+                        state: SessionStateFfi::Closed,
+                    });
                     return;
                 }
             }
@@ -265,12 +290,18 @@ async fn run_session(
             Err(_) => continue, // timeout: loop back to check commands
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
-                listener.on_event(SessionEventFfi::State { state: SessionStateFfi::Closed });
+                listener.on_event(SessionEventFfi::State {
+                    state: SessionStateFfi::Closed,
+                });
                 return;
             }
             Ok(Err(e)) => {
-                listener.on_event(SessionEventFfi::Error { message: e.to_string() });
-                listener.on_event(SessionEventFfi::State { state: SessionStateFfi::Closed });
+                listener.on_event(SessionEventFfi::Error {
+                    message: e.to_string(),
+                });
+                listener.on_event(SessionEventFfi::State {
+                    state: SessionStateFfi::Closed,
+                });
                 return;
             }
         }
