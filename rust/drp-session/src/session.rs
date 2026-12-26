@@ -356,15 +356,67 @@ impl Session {
                 self.write_all(&envelope).await?;
                 self.srp_exchange(options).await
             }
-            SecurityType::AppleRsaSrp => Err(SessionError::Protocol(
-                "Apple RSA-SRP (33) is not implemented yet; use direct SRP (36)".into(),
-            )),
+            SecurityType::AppleRsaSrp => self.rsa_srp_exchange(options).await,
             other => Err(SessionError::Protocol(format!(
                 "unsupported security type {} ({})",
                 other as u8,
                 other.name()
             ))),
         }
+    }
+
+    /// Apple RSA1 / RSA-SRP (security type 33).
+    async fn rsa_srp_exchange(
+        &mut self,
+        options: &ConnectOptions,
+    ) -> Result<AuthMethod, SessionError> {
+        use drp_protocol::auth::apple_srp;
+
+        // 1. RSA1 init → server RSA public key
+        self.write_all(&apple_srp::rsa1_init()).await?;
+        let pkt_len = self.read_u32().await? as usize;
+        let pkt = self.read_exact(pkt_len).await?;
+        let key = apple_srp::parse_rsa_response(&pkt)?;
+
+        // 2. c2s1: RSA-encrypted username envelope
+        self.write_all(&apple_srp::build_c2s1(&key, &options.credentials.username)?)
+            .await?;
+
+        // 3. s2c1: SRP challenge
+        let len = self.read_u32().await? as usize;
+        let body = self.read_exact(len).await?;
+        let challenge = apple_srp::parse_srp_challenge(&body)?;
+
+        // 4. SRP math + c2s2 proof envelope
+        let client = apple_srp::solve(&challenge, &options.credentials.password)?;
+        let proof = client.proof(&challenge.options);
+        self.write_all(&apple_srp::build_c2s2(&proof, &challenge.options))
+            .await?;
+
+        // 5. s2c2: proof blob (u32 len || bytes), then a separate u32 SecurityResult
+        let len = self.read_u32().await? as usize;
+        let body = self.read_exact(len).await?;
+        let result = self.read_u32().await?;
+        if result != 0 {
+            return Err(SessionError::AuthRejected(format!(
+                "SRP auth rejected (result {result})"
+            )));
+        }
+        match apple_srp::parse_srp_proof_blob(&body)? {
+            Some(m2) if apple_srp::verify_m2(&client, &m2) => {}
+            Some(_) => {
+                return Err(SessionError::AuthRejected(
+                    "server SRP proof mismatch".into(),
+                ));
+            }
+            None => {
+                return Err(SessionError::Protocol(
+                    "SRP succeeded but the proof blob is not a 64-byte M2".into(),
+                ));
+            }
+        }
+        let _wrap_key = apple_srp::wrap_key(client.session_key());
+        Ok(AuthMethod::AppleRsaSrp)
     }
 
     async fn srp_exchange(&mut self, options: &ConnectOptions) -> Result<AuthMethod, SessionError> {

@@ -357,6 +357,11 @@ impl SrpClient {
         }
     }
 
+    /// The M2 value the server must prove (for callers that verify manually).
+    pub fn expected_server_proof(&self) -> [u8; HASH_LEN] {
+        self.expected_m2
+    }
+
     /// Verify the server's final proof and return the wrap key.
     pub fn verify(&self, proof: &SrpServerProof) -> Result<[u8; 16], AuthError> {
         if proof.m2 != self.expected_m2 {

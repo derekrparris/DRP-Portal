@@ -5,6 +5,7 @@
 //! Kerberos (35) is recognised and skipped.
 
 pub mod apple_dh;
+pub mod apple_srp;
 pub mod srp;
 pub mod vnc;
 
@@ -66,17 +67,22 @@ impl AuthMethod {
 
 /// Choose an auth branch from the server's advertised list.
 ///
-/// Auto order: Direct SRP (36) → RSA-SRP (33) → Apple DH (30) → VNC-DES (2) → None (1).
+/// Auto order: RSA-SRP (33) → Apple DH (30) → Direct SRP (36) → VNC-DES (2) → None (1).
+///
+/// 33 is preferred because it is the branch macOS 15+ uses for account auth
+/// and is verified against a live `screensharingd`. Direct SRP (36) is kept
+/// as a fallback: its cleartext identity envelope framing is not yet confirmed
+/// against a live server.
 pub fn negotiate(offered: &[SecurityType], pref: AuthPreference) -> Option<AuthMethod> {
     let has = |t: SecurityType| offered.contains(&t);
     match pref {
         AuthPreference::Auto => {
-            if has(SecurityType::AppleDirectSrp) {
-                Some(AuthMethod::AppleDirectSrp)
-            } else if has(SecurityType::AppleRsaSrp) {
+            if has(SecurityType::AppleRsaSrp) {
                 Some(AuthMethod::AppleRsaSrp)
             } else if has(SecurityType::AppleDh) {
                 Some(AuthMethod::AppleDh)
+            } else if has(SecurityType::AppleDirectSrp) {
+                Some(AuthMethod::AppleDirectSrp)
             } else if has(SecurityType::VncAuth) {
                 Some(AuthMethod::VncAuth)
             } else if has(SecurityType::None) {
@@ -86,12 +92,12 @@ pub fn negotiate(offered: &[SecurityType], pref: AuthPreference) -> Option<AuthM
             }
         }
         AuthPreference::Account => {
-            if has(SecurityType::AppleDirectSrp) {
-                Some(AuthMethod::AppleDirectSrp)
-            } else if has(SecurityType::AppleRsaSrp) {
+            if has(SecurityType::AppleRsaSrp) {
                 Some(AuthMethod::AppleRsaSrp)
             } else if has(SecurityType::AppleDh) {
                 Some(AuthMethod::AppleDh)
+            } else if has(SecurityType::AppleDirectSrp) {
+                Some(AuthMethod::AppleDirectSrp)
             } else {
                 None
             }
@@ -124,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_prefers_srp_over_dh_over_vnc() {
+    fn auto_prefers_rsa_srp_over_dh_over_vnc() {
         let apple = [
             SecurityType::AppleDh,
             SecurityType::AppleRsaSrp,
@@ -133,11 +139,11 @@ mod tests {
         ];
         assert_eq!(
             negotiate(&apple, AuthPreference::Auto),
-            Some(AuthMethod::AppleDirectSrp)
+            Some(AuthMethod::AppleRsaSrp)
         );
         assert_eq!(
-            negotiate(&apple[..2], AuthPreference::Auto),
-            Some(AuthMethod::AppleRsaSrp)
+            negotiate(&[SecurityType::AppleDirectSrp], AuthPreference::Auto),
+            Some(AuthMethod::AppleDirectSrp)
         );
         assert_eq!(
             negotiate(&apple[..1], AuthPreference::Auto),
