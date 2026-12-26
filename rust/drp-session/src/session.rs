@@ -162,7 +162,15 @@ impl Session {
             events,
         };
 
-        session.handshake(options).await?;
+        let handshake_timeout = Duration::from_secs(20);
+        match tokio::time::timeout(handshake_timeout, session.handshake(options)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(SessionError::Protocol(format!(
+                    "handshake timed out after {handshake_timeout:?}"
+                )));
+            }
+        }
         session.state = SessionState::Streaming;
         session
             .events
@@ -222,7 +230,16 @@ impl Session {
 
     async fn handshake(&mut self, options: &ConnectOptions) -> Result<(), SessionError> {
         // 1. Protocol version
-        let banner = self.read_exact(ProtocolVersion::BANNER_LEN).await?;
+        let banner = match self.read_exact(ProtocolVersion::BANNER_LEN).await {
+            Ok(b) => b,
+            Err(SessionError::Closed) => {
+                return Err(SessionError::Protocol(
+                    "server closed the connection before sending a banner — it may be                      rate-limiting after repeated failed attempts; wait a minute and retry"
+                        .into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         let version =
             ProtocolVersion::parse(&banner).map_err(|e| SessionError::Protocol(e.to_string()))?;
         self.write_all(version.banner()).await?;
@@ -257,8 +274,13 @@ impl Session {
         // 3. Authentication
         let method = self.authenticate(security_type, options).await?;
 
-        // 4. SecurityResult (not sent for type None outside Apple 3.889)
-        if !(security_type == SecurityType::None && !matches!(version, ProtocolVersion::Apple3_889))
+        // 4. SecurityResult. Not sent for type None outside Apple 3.889, and
+        // already consumed inside the type-33 exchange (it follows the proof
+        // blob in the same frame).
+        let result_consumed = security_type == SecurityType::AppleRsaSrp;
+        if !result_consumed
+            && !(security_type == SecurityType::None
+                && !matches!(version, ProtocolVersion::Apple3_889))
         {
             let raw = self.read_exact(4).await?;
             let mut r = Reader::new(&raw);
