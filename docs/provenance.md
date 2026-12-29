@@ -77,3 +77,14 @@ desktop:       3840x2160 "Derek's Mac Studio"
 
 Both probes completed authentication and the ServerInit exchange against the live
 Mac Studio.
+
+First High Performance capture against the live Mac Studio (3840x2160, Apple
+003.889, type 33, record layer active): the 5-frame capture decoded to a
+3840x2160 PPM (8,197,304 non-black pixels, 45 distinct colours in a sampled
+grid) — the `0x3ea` still-image codec decodes to real desktop content.
+Channel-value analysis of the capture settles the `0x3ea` layout question: all
+32 distinct channel values are exactly the 5-bit expansion set
+`(v << 3) | (v >> 2)`, so `0x3ea` is **RGB 5-5-5** (bit 15 unused), not 5-6-5.
+The 1.0 fps seen on that run was our own `0x09` AutoFrameBufferUpdate interval
+(1,000,000 us, the native media-mode value); the Phase 4 framebuffer path now
+arms at 0.

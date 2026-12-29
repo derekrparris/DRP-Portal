@@ -549,10 +549,11 @@ pub fn zlib_decompress(compressed: &[u8], max_out: usize) -> Result<Vec<u8>> {
 //   0x3ea  big-endian u16, RGB 5-5-5 below an unused top bit
 //           row = 2w bytes
 //
-// Note on 0x3ea: the public protocol write-ups disagree on the bit layout.
-// The one that was verified by decoding live captures reports RGB 5-5-5 with
-// the top bit unused (bit 15); another summary says RGB 5-6-5. We follow the
-// capture-verified 5-5-5 layout; a live 0x3ea capture settles it.
+// Note on 0x3ea: the public protocol write-ups disagreed on the bit layout
+// (RGB 5-5-5 with an unused top bit vs RGB 5-6-5). A live capture from
+// screensharingd settled it: every channel value in the decoded frame is one
+// of the 32 5-bit expansion values (v << 3 | v >> 2) and none needs 6 bits,
+// so the layout is RGB 5-5-5 with bit 15 unused.
 
 /// The persistent zlib streams for the Apple codec encodings (one stream per
 /// encoding, plus the standard zlib 0x06 stream).
