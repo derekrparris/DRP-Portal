@@ -18,3 +18,7 @@ drp-tailscale = { path = "../drp-tailscale", version = "0.1.0" }
 thiserror.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+drp-tailscale-testkit = { path = "../drp-tailscale-testkit", version = "0.1.0" }
