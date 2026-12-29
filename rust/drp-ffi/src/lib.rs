@@ -354,18 +354,42 @@ async fn run_session(
             }
         }
 
-        // Wait for either a server message or a command.
-        let poll = tokio::time::timeout(std::time::Duration::from_millis(50), session.poll_once());
-        match poll.await {
+        // Wait for a server message or a command. `next_message_type` is
+        // cancel-safe (it consumes a byte only once it has arrived), so the
+        // 50 ms timeout can be dropped without desynchronising the stream;
+        // the rest of the message is then read without a timeout.
+        let poll = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            session.next_message_type(),
+        );
+        let msg_type = match poll.await {
             Err(_) => continue, // timeout: loop back to check commands
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
+            Ok(Ok(Some(t))) => t,
+            Ok(Ok(None)) => {
                 listener.on_event(SessionEventFfi::State {
                     state: SessionStateFfi::Closed,
                 });
                 return;
             }
             Ok(Err(e)) => {
+                listener.on_event(SessionEventFfi::Error {
+                    message: e.to_string(),
+                });
+                listener.on_event(SessionEventFfi::State {
+                    state: SessionStateFfi::Closed,
+                });
+                return;
+            }
+        };
+        match session.handle_message(msg_type).await {
+            Ok(true) => {}
+            Ok(false) => {
+                listener.on_event(SessionEventFfi::State {
+                    state: SessionStateFfi::Closed,
+                });
+                return;
+            }
+            Err(e) => {
                 listener.on_event(SessionEventFfi::Error {
                     message: e.to_string(),
                 });

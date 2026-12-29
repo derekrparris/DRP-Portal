@@ -730,16 +730,42 @@ impl Session {
     // ── Message loop ──────────────────────────────────────────────────────
 
     /// Process one server message. Returns `false` when the connection closed.
+    ///
+    /// Not cancel-safe: once the message-type byte is consumed, the whole
+    /// message must be read. Callers that need a timeout around waiting for a
+    /// message should use [`Session::next_message_type`] (cancel-safe) followed
+    /// by [`Session::handle_message`].
     pub async fn poll_once(&mut self) -> Result<bool, SessionError> {
-        let msg_type = match self.read_u8().await {
-            Ok(t) => t,
-            Err(SessionError::Closed) => {
+        match self.next_message_type().await? {
+            None => Ok(false),
+            Some(msg_type) => self.handle_message(msg_type).await,
+        }
+    }
+
+    /// Wait for the next server message type byte. Cancel-safe: the byte is
+    /// only consumed once it has arrived, so a timeout around this call never
+    /// leaves the stream half-read.
+    ///
+    /// Returns `Ok(None)` when the connection closed.
+    pub async fn next_message_type(&mut self) -> Result<Option<u8>, SessionError> {
+        // Wait until at least one byte is buffered without consuming it, so a
+        // cancelled future leaves the stream untouched.
+        if self.buf.is_empty() {
+            let mut tmp = [0u8; 16 * 1024];
+            let n = self.conn.reader.read(&mut tmp).await?;
+            if n == 0 {
                 self.state = SessionState::Closed;
                 self.events.push(SessionEvent::State(SessionState::Closed));
-                return Ok(false);
+                return Ok(None);
             }
-            Err(e) => return Err(e),
-        };
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(Some(self.buf.remove(0)))
+    }
+
+    /// Handle one server message whose type byte was already read by
+    /// [`Session::next_message_type`]. Returns `false` when the connection closed.
+    pub async fn handle_message(&mut self, msg_type: u8) -> Result<bool, SessionError> {
         match msg_type {
             messages::s2c::FRAMEBUFFER_UPDATE => {
                 let _pad = self.read_u8().await?;
