@@ -105,6 +105,7 @@ out/
 captures/
 *.pcap
 *.pcapng
+*.ppm
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Secrets / local config (never commit)

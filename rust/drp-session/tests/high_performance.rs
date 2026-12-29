@@ -244,6 +244,13 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
         assert_eq!(msg[0], 0x00, "SetPixelFormat third");
         let msg = read_record(&mut sock, &mut layer);
         assert_eq!(msg[0], 0x09, "AutoFrameBufferUpdate fourth");
+        // Push interval 0 = push as fast as the Mac captures (the framebuffer
+        // is the picture in the Phase 4 path; Phase 5 media uses 1 s).
+        assert_eq!(
+            u32::from_be_bytes([msg[4], msg[5], msg[6], msg[7]]),
+            drp_protocol::apple::PUSH_INTERVAL_STANDARD_US,
+            "AutoFrameBufferUpdate push interval"
+        );
         let msg = read_record(&mut sock, &mut layer);
         assert_eq!(msg[0], 0x03, "FramebufferUpdateRequest fifth");
 

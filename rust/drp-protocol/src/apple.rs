@@ -174,10 +174,14 @@ pub fn auto_framebuffer_update(interval_us: u32, x: u16, y: u16, w: u16, h: u16)
     out.into_vec()
 }
 
-/// Push interval used by native Standard sessions: no artificial delay.
+/// Push interval for a framebuffer-backed session: no artificial delay (the
+/// Mac pushes as fast as it captures). Used by native Standard sessions and by
+/// DRP Portal's High Performance framebuffer path (Phase 4), where the
+/// framebuffer is the picture.
 pub const PUSH_INTERVAL_STANDARD_US: u32 = 0;
-/// Push interval used by native High Performance sessions: one update a second
-/// (enough to keep the cursor pseudo-encoding armed).
+/// Push interval used by native High Performance sessions when the HEVC media
+/// stream is the picture: one update a second (enough to keep the cursor
+/// pseudo-encoding armed). Phase 5 media uses this.
 pub const PUSH_INTERVAL_MEDIA_US: u32 = 1_000_000;
 /// All-ones interval: turns server-driven pushes off (paused).
 pub const PUSH_INTERVAL_PAUSED_US: u32 = u32::MAX;

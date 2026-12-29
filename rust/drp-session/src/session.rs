@@ -198,6 +198,10 @@ pub struct Session {
     /// Current record-layer content key (also the key for `0x10` encrypted
     /// input events). Set from the rekey; before that, the auth wrap key.
     content_key: Option<[u8; BLOCK]>,
+    /// Push interval (microseconds) armed with `0x09` AutoFrameBufferUpdate.
+    /// 0 = push as fast as the Mac captures (the framebuffer is the picture in
+    /// the Phase 4 path); Phase 5 media switches to the 1 s media interval.
+    push_interval_us: u32,
 }
 
 impl Session {
@@ -233,6 +237,7 @@ impl Session {
             media_announce: None,
             high_performance: false,
             content_key: None,
+            push_interval_us: apple::PUSH_INTERVAL_STANDARD_US,
         };
 
         let handshake_timeout = Duration::from_secs(20);
@@ -454,7 +459,7 @@ impl Session {
             self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
                 .await?;
             self.write_all(&apple::auto_framebuffer_update(
-                apple::PUSH_INTERVAL_MEDIA_US,
+                self.push_interval_us,
                 0,
                 0,
                 width,
@@ -1007,7 +1012,7 @@ impl Session {
                 self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
                     .await?;
                 self.write_all(&apple::auto_framebuffer_update(
-                    apple::PUSH_INTERVAL_MEDIA_US,
+                    self.push_interval_us,
                     0,
                     0,
                     w,
