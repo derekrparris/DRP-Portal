@@ -361,7 +361,12 @@ impl Session {
                 SecurityTypes::Offered(types) => {
                     let method = auth::negotiate(&types, options.auth_preference)
                         .ok_or(SessionError::NoSecurityType)?;
-                    self.write_all(&[method.security_type() as u8]).await?;
+                    // Apple RSA-SRP (33) sends the selector byte together with the
+                    // RSA1 init message (one write, see apple_srp::rsa1_init); for
+                    // every other type the selector is written on its own.
+                    if method != AuthMethod::AppleRsaSrp {
+                        self.write_all(&[method.security_type() as u8]).await?;
+                    }
                     method.security_type()
                 }
             }

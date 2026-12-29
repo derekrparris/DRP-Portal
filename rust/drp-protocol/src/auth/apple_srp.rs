@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Apple RSA1 / RSA-SRP authentication — RFB security type 33.
 //!
-//! Wire flow (all after the client selects security type `0x21`):
-//! 1. Client → `RSA1 init` (15 bytes): `u32 10 || u16 0x0100 || "RSA1" || u16 0 || u16 0`
+//! Wire flow:
+//! 1. Client → `RSA1 init` (15 bytes, written in one go, selector included):
+//!    `0x21 || u32 10 || u16 0x0100 || "RSA1" || u16 0 || u16 0`
 //! 2. Server → `u32 pkt_len || u16 dir || u32 key_len || DER SPKI[key_len]` (+ trailing 0)
 //! 3. Client → c2s1 (654 bytes): `u32 650 || u16 1 || "RSA1" || u16 2 || u16 256 ||
 //!    RSA-PKCS1v15( u32 len || u32 ulen || username || 0 0 0 )[256] || 384 zeros`
@@ -35,7 +36,15 @@ pub const C2S2_LEN: usize = 1076;
 /// SRP modulus length in bytes (4096-bit group).
 pub const SRP_MODULUS_LEN: usize = 512;
 
-/// The 15-byte RSA1 init message (includes the 0x21 security-type selector).
+/// The 15-byte RSA1 init message: `0x21 || u32 10 || u16 0x0100 || "RSA1" ||
+/// u16 0 || u16 0`.
+///
+/// This is the **complete** message including the `0x21` security-type selector
+/// byte, and it must be written in one call. The server reads the selector and
+/// the `u32` length that follows it from the same buffer; writing the selector
+/// separately and then this message with a second `0x21` (or coalescing a
+/// separate selector write with it) makes the server read `21 00 00 00` as the
+/// message length and reject the session (`messageResult -2`).
 pub fn rsa1_init() -> [u8; 15] {
     let mut out = [0u8; 15];
     out[0] = 0x21; // security type 33 selector
@@ -266,12 +275,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rsa1_init_is_15_bytes() {
+    fn rsa1_init_is_15_bytes_including_selector() {
+        // Complete message: selector byte, u32 length, 10-byte RSA1 init.
         let init = rsa1_init();
         assert_eq!(init.len(), 15);
         assert_eq!(init[0], 0x21);
         assert_eq!(&init[1..5], &10u32.to_be_bytes());
+        assert_eq!(&init[5..7], &0x0100u16.to_be_bytes());
         assert_eq!(&init[7..11], b"RSA1");
+        assert_eq!(&init[11..15], &[0, 0, 0, 0]);
     }
 
     #[test]
