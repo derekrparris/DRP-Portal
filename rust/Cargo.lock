@@ -480,7 +480,11 @@ dependencies = [
  "drp-session",
  "drp-tailscale",
  "env_logger",
+ "flate2",
  "log",
+ "md-5",
+ "num-bigint",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

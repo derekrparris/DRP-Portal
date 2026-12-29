@@ -20,3 +20,9 @@ thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+md-5.workspace = true
+num-bigint.workspace = true
+tempfile = "3"

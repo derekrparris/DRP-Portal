@@ -32,6 +32,8 @@ struct Args {
     out: Option<String>,
     auth: AuthPreference,
     high_performance: bool,
+    resize: Option<(u16, u16)>,
+    clipboard: Option<String>,
     tailscale: bool,
     ts_state: String,
     ts_hostname: String,
@@ -44,9 +46,9 @@ fn usage() -> ! {
     eprintln!(
         "usage: drp <probe|capture|bench|record> <host> [--port N] [--user U] [--password P]\n\
          \x20            [--frames N] [--out FILE] [--auth auto|account|vnc]\n\
-         \x20            [--high-performance] [--tailscale] [--ts-state DIR]\n\
-         \x20            [--ts-hostname NAME] [--ts-authkey KEY] [--ts-control-url URL]\n\
-         \x20            [--ts-login-timeout SECS]"
+         \x20            [--high-performance] [--resize WxH] [--clipboard TEXT]\n\
+         \x20            [--tailscale] [--ts-state DIR] [--ts-hostname NAME]\n\
+         \x20            [--ts-authkey KEY] [--ts-control-url URL] [--ts-login-timeout SECS]"
     );
     std::process::exit(2)
 }
@@ -65,6 +67,8 @@ fn parse_args() -> Args {
         out: None,
         auth: AuthPreference::Auto,
         high_performance: false,
+        resize: None,
+        clipboard: None,
         tailscale: false,
         ts_state: "tailscale-state".into(),
         ts_hostname: "drp-portal-cli".into(),
@@ -81,6 +85,15 @@ fn parse_args() -> Args {
             "--frames" => args.frames = value().parse().unwrap_or_else(|_| usage()),
             "--out" => args.out = Some(value()),
             "--high-performance" => args.high_performance = true,
+            "--resize" => {
+                let v = value();
+                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+                args.resize = Some((
+                    w.parse().unwrap_or_else(|_| usage()),
+                    h.parse().unwrap_or_else(|_| usage()),
+                ));
+            }
+            "--clipboard" => args.clipboard = Some(value()),
             "--tailscale" => args.tailscale = true,
             "--ts-state" => args.ts_state = value(),
             "--ts-hostname" => args.ts_hostname = value(),
@@ -172,7 +185,8 @@ async fn start_tailscale_node(args: &Args) -> Result<Node, String> {
 }
 
 /// Write a framebuffer as a binary PPM (P6) for eyeballing in any image viewer.
-fn write_ppm(fb: &Framebuffer, path: &str) -> std::io::Result<()> {
+/// Returns the number of bytes written.
+fn write_ppm(fb: &Framebuffer, path: &str) -> std::io::Result<usize> {
     use std::io::Write;
     let (w, h) = (fb.width(), fb.height());
     let mut out = Vec::with_capacity(w * h * 3 + 32);
@@ -180,7 +194,37 @@ fn write_ppm(fb: &Framebuffer, path: &str) -> std::io::Result<()> {
     for px in fb.pixels().chunks_exact(4) {
         out.extend_from_slice(&[px[2], px[1], px[0]]); // BGRA -> RGB
     }
-    std::fs::File::create(path)?.write_all(&out)
+    std::fs::File::create(path)?.write_all(&out)?;
+    Ok(out.len())
+}
+
+/// Simple content fingerprint of the framebuffer (FNV-1a over BGRA bytes).
+fn framebuffer_checksum(fb: &Framebuffer) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in fb.pixels() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Count pixels that are not fully transparent black.
+fn non_black_pixels(fb: &Framebuffer) -> usize {
+    fb.pixels()
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count()
+}
+
+/// Print a one-line summary of the framebuffer (for capture/bench verification).
+fn print_frame_stats(fb: &Framebuffer) {
+    println!(
+        "frame:          {}x{} ({} non-black pixels, checksum {:016x})",
+        fb.width(),
+        fb.height(),
+        non_black_pixels(fb),
+        framebuffer_checksum(fb)
+    );
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -226,6 +270,14 @@ async fn main() -> ExitCode {
         session.is_high_performance(),
         info.server.is_apple_extended()
     );
+
+    if let Some(text) = &args.clipboard {
+        if let Err(e) = session.client_cut_text(text).await {
+            eprintln!("clipboard: {e}");
+        } else {
+            println!("clipboard:     sent {} char(s)", text.chars().count());
+        }
+    }
 
     if args.command == "probe" {
         let _ = session.disconnect().await;
@@ -317,16 +369,58 @@ async fn main() -> ExitCode {
             .any(|e| matches!(e, SessionEvent::Frame))
         {
             frames += 1;
+            if frames == 1 {
+                if let Some((w, h)) = args.resize {
+                    println!("resize:         requesting {w}x{h}");
+                    if let Err(e) = session.request_resize(w, h).await {
+                        eprintln!("resize failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    // Wait for the server's 0x451 layout to confirm the new geometry.
+                    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                    let mut applied = None;
+                    while Instant::now() < deadline {
+                        match session.poll_once().await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                eprintln!("session error while waiting for resize: {e}");
+                                break;
+                            }
+                        }
+                        for ev in session.take_events() {
+                            if let SessionEvent::Resize(nw, nh) = ev {
+                                applied = Some((nw, nh));
+                            }
+                        }
+                        if applied.is_some() {
+                            break;
+                        }
+                    }
+                    match applied {
+                        Some((w, h)) => println!("resize:         server applied {w}x{h}"),
+                        None => println!("resize:         no 0x451 layout received within 10s"),
+                    }
+                }
+            }
         }
     }
     let elapsed = start.elapsed();
 
+    print_frame_stats(&session.framebuffer);
     if let Some(path) = &args.out {
-        if let Err(e) = write_ppm(&session.framebuffer, path) {
-            eprintln!("could not write {path}: {e}");
-            return ExitCode::FAILURE;
+        match write_ppm(&session.framebuffer, path) {
+            Ok(bytes) => {
+                let abs = std::fs::canonicalize(path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.clone());
+                println!("wrote {path} ({bytes} bytes) -> {abs}");
+            }
+            Err(e) => {
+                eprintln!("could not write {path}: {e}");
+                return ExitCode::FAILURE;
+            }
         }
-        println!("wrote {path}");
     }
 
     if args.command == "bench" {
@@ -338,4 +432,35 @@ async fn main() -> ExitCode {
 
     let _ = session.disconnect().await;
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ppm_header_and_payload_are_bgra_to_rgb() {
+        let mut fb = Framebuffer::new(2, 1);
+        fb.put_pixel(0, 0, [1, 2, 3, 255]); // B,G,R,A
+        fb.put_pixel(1, 0, [10, 20, 30, 255]);
+        let dir = std::env::temp_dir().join(format!("drp-ppm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frame.ppm");
+        let bytes = write_ppm(&fb, path.to_str().unwrap()).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, data.len());
+        assert_eq!(&data[..11], b"P6\n2 1\n255\n");
+        assert_eq!(&data[11..], &[3, 2, 1, 30, 20, 10]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksum_and_non_black_count() {
+        let mut fb = Framebuffer::new(2, 1);
+        assert_eq!(non_black_pixels(&fb), 0);
+        let empty_checksum = framebuffer_checksum(&fb);
+        fb.put_pixel(1, 0, [0, 0, 1, 255]); // red only (B=0,G=0,R=1)
+        assert_eq!(non_black_pixels(&fb), 1);
+        assert_ne!(framebuffer_checksum(&fb), empty_checksum);
+    }
 }

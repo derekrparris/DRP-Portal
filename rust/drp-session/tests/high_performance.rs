@@ -116,6 +116,12 @@ enum Mode {
     /// After the first update: send a cursor SELECT (cache hit) and a
     /// mid-session rekey, then read two encrypted input events from the client.
     SelectAndRekey,
+    /// After the first update: read the client's dynamic SetDisplayConfiguration
+    /// (0x1d) and answer with a 0x451 layout carrying the new geometry.
+    Resize,
+    /// After the first update: announce a clipboard change (0x14 cmd=2), read
+    /// the client's 0x0b fetch, and send a 0x1f ClipboardSend with text.
+    Clipboard,
 }
 
 /// Start a mock Apple 003.889 High Performance server.
@@ -333,6 +339,132 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
         let rearm2 = read_record(&mut sock, &mut layer);
         assert_eq!(rearm2[0], 0x03, "re-arm: FramebufferUpdateRequest");
 
+        if let Mode::Resize = mode {
+            // 12. The client asks for a resize with a dynamic 0x1d descriptor.
+            let req = read_record(&mut sock, &mut layer);
+            assert_eq!(req[0], 0x1d, "expected SetDisplayConfiguration");
+            // The spec's (M) offsets are from the start of the full message:
+            // the display descriptor begins at 0x0c and its mode table at
+            // D+0x9c. The first mode entry is u32 width, u32 height.
+            let mode_off = 0x0c + 0x9c;
+            let req_w = u32::from_be_bytes([
+                req[mode_off],
+                req[mode_off + 1],
+                req[mode_off + 2],
+                req[mode_off + 3],
+            ]);
+            let req_h = u32::from_be_bytes([
+                req[mode_off + 4],
+                req[mode_off + 5],
+                req[mode_off + 6],
+                req[mode_off + 7],
+            ]);
+            assert_eq!((req_w, req_h), (1280, 720), "requested resize");
+            // display_flags bit 0 (dynamic) at D+0x7a
+            let df_off = 0x0c + 0x7a;
+            let display_flags = u32::from_be_bytes([
+                req[df_off],
+                req[df_off + 1],
+                req[df_off + 2],
+                req[df_off + 3],
+            ]);
+            assert_eq!(display_flags & 1, 1, "dynamic resolution flag set");
+            let dt_off = 0x0c + 0x7e;
+            let display_type = u32::from_be_bytes([
+                req[dt_off],
+                req[dt_off + 1],
+                req[dt_off + 2],
+                req[dt_off + 3],
+            ]);
+            assert_eq!(display_type, 4, "virtual display type");
+
+            // Answer with a 0x451 layout at 1280x720 (backing 2560x1440).
+            let mut lp = Writer::new();
+            lp.u16(0x14 + 0x38)
+                .u16(5)
+                .u16(1280)
+                .u16(720)
+                .u16(2560)
+                .u16(1440)
+                .u32(0xffffffff)
+                .u32(0x5)
+                .u16(1)
+                .f64(2.0)
+                .f64(1.0)
+                .u32(42)
+                .u16(0)
+                .u16(0)
+                .u16(1280)
+                .u16(720)
+                .u16(0)
+                .u16(0)
+                .u16(2560)
+                .u16(1440)
+                .u32(1)
+                .u8(32)
+                .u8(24)
+                .u8(0)
+                .u8(1)
+                .u16(255)
+                .u16(255)
+                .u16(255)
+                .u8(16)
+                .u8(8)
+                .u8(0)
+                .zeros(3);
+            let lp = lp.into_vec();
+            let mut upd = Writer::new();
+            upd.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+            upd.u16(0)
+                .u16(0)
+                .u16(2560)
+                .u16(1440)
+                .i32(encoding::APPLE_DISPLAY_LAYOUT)
+                .bytes(&lp);
+            let records = layer.encrypt_message(&upd.into_vec());
+            write_all(&mut sock, &records);
+        }
+
+        if let Mode::Clipboard = mode {
+            // 12. MiscStatus cmd=2: remote clipboard changed.
+            let mut misc = Writer::new();
+            misc.u8(s2c::MISC_STATUS).u8(0).u16(4).u16(1).u16(2);
+            let records = layer.encrypt_message(&misc.into_vec());
+            write_all(&mut sock, &records);
+
+            // The client answers with 0x0b ClipboardFetch.
+            let fetch = read_record(&mut sock, &mut layer);
+            assert_eq!(fetch[0], 0x0b, "expected ClipboardFetch");
+            assert_eq!(fetch.len(), 8);
+
+            // Build a pasteboard archive with one utf8 text item.
+            let text = b"hello from the Mac";
+            let mut archive = Writer::new();
+            archive.u32(1); // item_count
+            let uti = b"public.utf8-plain-text";
+            archive
+                .u32(uti.len() as u32)
+                .bytes(uti)
+                .u32(0)
+                .u32(0)
+                .u32(text.len() as u32)
+                .bytes(text);
+            let archive = archive.into_vec();
+            let compressed = compress(&archive);
+
+            let mut cs = Writer::new();
+            cs.u8(s2c::CLIPBOARD_SEND)
+                .u8(0)
+                .u8(1)
+                .u8(0)
+                .u32(0)
+                .u32(archive.len() as u32)
+                .u32(compressed.len() as u32)
+                .bytes(&compressed);
+            let records = layer.encrypt_message(&cs.into_vec());
+            write_all(&mut sock, &records);
+        }
+
         if let Mode::SelectAndRekey = mode {
             // 12. Send a cursor SELECT for the cached 0x3e8 shape (no pixels),
             //     and a second rekey (generation 2) wrapped under the current
@@ -527,4 +659,122 @@ async fn cursor_select_mid_session_rekey_and_click_events() {
     let _ = session.disconnect().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     srv.handle.join().expect("server thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_resize_request_is_answered_with_layout() {
+    let srv = spawn_hp_server_with(Mode::Resize);
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        credentials: Credentials {
+            username: "derek".into(),
+            password: "hunter2".into(),
+        },
+        auth_preference: AuthPreference::Account,
+        transport: TransportKind::Tcp,
+        high_performance: true,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    assert!(session.is_high_performance());
+
+    // Wait for the first frame (64x32).
+    let mut got_frame = false;
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        if session
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Frame))
+        {
+            got_frame = true;
+            break;
+        }
+    }
+    assert!(got_frame);
+    assert_eq!(
+        (session.framebuffer.width(), session.framebuffer.height()),
+        (64, 32)
+    );
+
+    // Ask for 1280x720: sends the dynamic 0x1d descriptor.
+    session
+        .request_resize(1280, 720)
+        .await
+        .expect("request resize");
+
+    // Wait for the 0x451 layout answer.
+    let mut resized = None;
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        for ev in session.take_events() {
+            if let SessionEvent::Resize(w, h) = ev {
+                resized = Some((w, h));
+            }
+        }
+        if resized.is_some() {
+            break;
+        }
+    }
+    assert_eq!(resized, Some((2560, 1440)));
+    assert_eq!(
+        (session.framebuffer.width(), session.framebuffer.height()),
+        (2560, 1440)
+    );
+    let layout = session.display_layout.as_ref().expect("layout");
+    assert_eq!(layout.geometry(), (1280, 720));
+    assert_eq!(layout.backing_geometry(), (2560, 1440));
+
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = srv.handle.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clipboard_change_triggers_fetch_and_decodes_clipboard_send() {
+    let srv = spawn_hp_server_with(Mode::Clipboard);
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        credentials: Credentials {
+            username: "derek".into(),
+            password: "hunter2".into(),
+        },
+        auth_preference: AuthPreference::Account,
+        transport: TransportKind::Tcp,
+        high_performance: true,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+
+    let mut clipboard = None;
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        for ev in session.take_events() {
+            if let SessionEvent::Clipboard(text) = ev {
+                clipboard = Some(text);
+            }
+        }
+        if clipboard.is_some() {
+            break;
+        }
+    }
+    assert_eq!(clipboard.as_deref(), Some("hello from the Mac"));
+
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = srv.handle.join();
 }
