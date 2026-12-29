@@ -649,7 +649,9 @@ impl Session {
         self.write_all(&apple_srp::build_c2s2(&proof, &challenge.options))
             .await?;
 
-        // 5. s2c2: proof blob (u32 len || bytes), then a separate u32 SecurityResult
+        // 5. s2c2: section-framed confirmation (u32 len || u32 step || u16 section_len
+        //    || u32 inner_len || %o M2 || %o server_iv || %s options || u32 max_buffer),
+        //    then a separate u32 SecurityResult.
         let len = self.read_u32().await? as usize;
         let body = self.read_exact(len).await?;
         let result = self.read_u32().await?;
@@ -658,8 +660,8 @@ impl Session {
                 "SRP auth rejected (result {result})"
             )));
         }
-        match apple_srp::parse_srp_proof_blob(&body)? {
-            Some(m2) if apple_srp::verify_m2(&client, &m2) => {}
+        match apple_srp::parse_srp_confirmation(&body)? {
+            Some(conf) if apple_srp::verify_m2(&client, &conf.m2) => {}
             Some(_) => {
                 return Err(SessionError::AuthRejected(
                     "server SRP proof mismatch".into(),
@@ -667,7 +669,7 @@ impl Session {
             }
             None => {
                 return Err(SessionError::Protocol(
-                    "SRP succeeded but the proof blob is not a 64-byte M2".into(),
+                    "SRP succeeded but the server sent a refusal confirmation".into(),
                 ));
             }
         }

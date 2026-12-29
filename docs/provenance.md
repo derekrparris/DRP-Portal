@@ -36,13 +36,17 @@ Recorded from `drp probe` / trace runs against a local Mac with Screen Sharing o
 - Type 30 (Apple DH): challenge is 1028 bytes — `u16 generator=5`, `u16 key_len=512`,
   512-byte modulus (4096-bit group), 512-byte server public.
 - Type 33 (RSA1/SRP): RSA1 init → 301-byte response (`u16 dir`, `u32 key_len=294`,
-  DER SPKI 2048-bit RSA key); c2s1 (654 B) → 1165-byte SRP challenge
-  (`12-byte TLV || 0x00 || N[512] || u16 g_len || g || u8 salt_len || salt ||
-  u16 B_len || B || u64 iterations || u16 cap_len || cap`), observed
+  DER SPKI 2048-bit RSA key); c2s1 (654 B) → 1165-byte SRP challenge body:
+  `u32 step(=2) || u16 section_len(=1159) || u32 inner_len(=1155) || inner`, where
+  `inner = u8 control(=0) || u16 N_len || N[512] || u16 g_len || g || u8 salt_len || salt ||
+  u16 B_len || B || u64 iterations || u16 cap_len || cap`; observed
   iterations 19417, cap `mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305,kdf=SALTED-SHA512-PBKDF2`.
-  c2s2 (1080 B) → `u32 len || proof blob` then a **separate** `u32 SecurityResult`.
-  On a wrong password the blob is 6 bytes (`00 00 00 02 00 00`) and result = 1.
-  On success the blob is the 64-byte M2.
+  c2s2 (1080 B) → confirmation body `u32 step(=2) || u16 section_len || u32 inner_len ||
+  %o M2(64) || %o server_iv(16) || %s options || u32 max_buffer_size`, then a
+  **separate** `u32 SecurityResult`.
+  On a wrong password the confirmation body is 6 bytes (`00 00 00 02 00 00`, step 2 with
+  an empty section) and result = 1. On success the confirmation carries the 64-byte M2.
+  The SRP-6a `M1` proof pads every group element (N, g, A, B) to the modulus length.
 - Type 36 (direct SRP): the cleartext identity envelope framing is **not**
   confirmed — every variant tried closed the connection. Auto order now prefers
   33, then 30, then 36.

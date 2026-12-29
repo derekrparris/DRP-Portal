@@ -209,6 +209,11 @@ impl Writer {
         self
     }
 
+    /// `u8 len || bytes`
+    pub fn u8_bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.u8(b.len() as u8).bytes(b)
+    }
+
     /// `u16 len || bytes`
     pub fn u16_bytes(&mut self, b: &[u8]) -> &mut Self {
         self.u16(b.len() as u16).bytes(b)
