@@ -44,8 +44,19 @@ impl ZlibStream {
     }
 
     /// Start decoding a new rectangle payload.
+    ///
+    /// Any bytes of the previous payload that were not yet fed to the
+    /// decompressor are kept in front of the new payload: the zlib stream is
+    /// one continuous stream for the whole connection, so dropping input
+    /// would desynchronise it.
     pub fn begin(&mut self, payload: &[u8]) {
-        self.input.clear();
+        if self.consumed > 0 {
+            if self.consumed >= self.input.len() {
+                self.input.clear();
+            } else {
+                self.input.drain(..self.consumed);
+            }
+        }
         self.input.extend_from_slice(payload);
         self.consumed = 0;
     }
@@ -71,12 +82,15 @@ impl ZlibStream {
                 )
                 .map_err(|e| WireError::Invalid(format!("zlib: {e}")))?;
             let produced = (self.decompress.total_out() - before_out) as usize;
+            // `total_in` is cumulative for the whole stream, so take the delta
+            // to advance the offset into this payload.
+            let consumed_now = (self.decompress.total_in() - before_in) as usize;
             self.out.extend(&scratch[..produced]);
-            self.consumed = self.decompress.total_in() as usize;
+            self.consumed += consumed_now;
             if self.out.len() > MAX_DECOMPRESSED {
                 return Err(WireError::Invalid("zlib expansion limit exceeded".into()));
             }
-            if produced == 0 && self.decompress.total_in() == before_in {
+            if produced == 0 && consumed_now == 0 {
                 return match status {
                     Status::StreamEnd => Err(WireError::Invalid(
                         "zlib stream ended before data was complete".into(),
@@ -630,6 +644,87 @@ mod tests {
 
         decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 2, 2), &mut z, chunk2).unwrap();
         assert_eq!(&fb.pixels()[..4], &[3, 3, 3, 255]);
+    }
+
+    /// A ZRLE payload of raw (uncompressed) 64×64 tiles, each filled with a
+    /// pixel derived from its index.
+    fn zrle_raw_tiles(tiles: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(tiles * (1 + 64 * 64 * 4));
+        for t in 0..tiles {
+            raw.push(0u8); // raw tile
+            let px = (t % 251) as u8;
+            for _ in 0..(64 * 64) {
+                raw.extend_from_slice(&[px, 0, 0, 255]);
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn zrle_persistent_stream_large_second_rect() {
+        // Regression: `consumed` was set from the cumulative `total_in()`
+        // while `input` only holds the current rectangle's payload, so a
+        // second rectangle whose output exceeds the 64 KiB scratch buffer
+        // panicked with "range start index out of range".
+        let w = 256;
+        let h = 256; // 4x4 tiles of 64x64
+        let mut fb = Framebuffer::new(w, h);
+        let mut z = ZlibStream::new();
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut raw1 = vec![1u8]; // solid tile
+        raw1.extend_from_slice(&[1, 2, 3, 255]);
+        enc.write_all(&raw1).unwrap();
+        enc.flush().unwrap();
+        let chunk1 = enc.get_ref().clone();
+
+        // Second rectangle: 16 raw tiles -> 16 * (1 + 16384) bytes, far more
+        // than one 64 KiB scratch buffer, forcing several `decompress` calls.
+        enc.write_all(&zrle_raw_tiles(16)).unwrap();
+        let full = enc.finish().unwrap();
+        let chunk2 = &full[chunk1.len()..];
+
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 64, 64), &mut z, &chunk1).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[1, 2, 3, 255]);
+
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, w, h), &mut z, chunk2).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[0, 0, 0, 255]);
+        // Tile 15 (bottom-right) has px = 15.
+        let last = (w * h - 1) * 4;
+        assert_eq!(&fb.pixels()[last..last + 4], &[15, 0, 0, 255]);
+    }
+
+    #[test]
+    fn zrlib_begin_keeps_unconsumed_input() {
+        // A rectangle whose decompressed output is larger than the 64 KiB
+        // scratch leaves input unconsumed; `begin` must carry it into the
+        // next payload instead of dropping it.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&zrle_raw_tiles(8)).unwrap(); // ~128 KiB output
+        enc.flush().unwrap();
+        let chunk1 = enc.get_ref().clone();
+
+        let mut z = ZlibStream::new();
+        z.begin(&chunk1);
+        // Pull the first 64 KiB of output only.
+        let first = z.take_bytes(64 * 1024).unwrap();
+        assert_eq!(first.len(), 64 * 1024);
+        let leftover = z.consumed() < chunk1.len();
+        assert!(leftover, "expected unconsumed input after a partial read");
+
+        // Now hand it the rest of the stream as a new payload: the unconsumed
+        // bytes must be decoded first.
+        enc.write_all(&[1u8, 9, 9, 9, 255]).unwrap(); // solid tile
+        let full = enc.finish().unwrap();
+        let chunk2 = &full[chunk1.len()..];
+        z.begin(chunk2);
+        // 8 tiles * (1 + 64*64*4) bytes + 5 bytes for the solid tile, minus the
+        // 64 KiB already taken.
+        let total = 8 * (1 + 64 * 64 * 4) + 5;
+        let remaining = total - 64 * 1024;
+        let rest = z.take_bytes(remaining).unwrap();
+        assert_eq!(rest.len(), remaining);
+        assert_eq!(&rest[rest.len() - 5..], &[1, 9, 9, 9, 255]); // solid tile sub-byte + pixel
     }
 
     #[test]
