@@ -299,19 +299,28 @@ pub struct DisplayDescriptor {
 }
 
 impl DisplayDescriptor {
+    /// Millimetres per backing pixel at 264 dpi (the value native's
+    /// serializer uses for the virtual display's physical size).
+    pub const MM_PER_PIXEL: f64 = 25.4 / 264.0;
+
     /// Build a static (non-dynamic) descriptor with one mode.
+    ///
+    /// The physical size is derived from the pixel size at 264 dpi: a Mac
+    /// refuses to create a display whose physical or maximum size is zero.
     pub fn static_display(width: u32, height: u32, hz: f64) -> Self {
         Self {
             name: String::new(),
             display_flags: 0,
             display_type: 0,
-            physical_width_mm: 0.0,
-            physical_height_mm: 0.0,
+            physical_width_mm: (width as f64 * Self::MM_PER_PIXEL) as f32,
+            physical_height_mm: (height as f64 * Self::MM_PER_PIXEL) as f32,
             max_width: width,
             max_height: height,
             current_mode_index: 0,
             preferred_mode_index: 0,
-            rotations: 0,
+            // Native's full dynamic descriptor sends 7 here (the virtual
+            // display rotations setting); screensharingd forwards it as-is.
+            rotations: 7,
             modes: vec![DisplayMode::new(width, height, width, height, hz)],
         }
     }
@@ -322,6 +331,21 @@ impl DisplayDescriptor {
         let mut d = Self::static_display(width, height, hz);
         d.display_flags = 1;
         d.display_type = 4;
+        d
+    }
+
+    /// Build a dynamic descriptor with a mode table: the requested logical
+    /// size first (as both pixels and points at 1x) plus the given preset
+    /// pixel sizes. The maximum backing size is the largest mode.
+    pub fn dynamic_display_with_modes(width: u32, height: u32, hz: f64) -> Self {
+        let mut d = Self::dynamic_display(width, height, hz);
+        d.max_width = width.max(3840);
+        d.max_height = height.max(2160);
+        d.modes = vec![
+            DisplayMode::new(width, height, width, height, hz),
+            DisplayMode::new(3840, 2160, 1920, 1080, hz),
+            DisplayMode::new(2880, 1800, 1440, 900, hz),
+        ];
         d
     }
 
@@ -562,6 +586,28 @@ mod tests {
         assert_eq!(r.u32().unwrap(), 0);
         let info_size = r.u16().unwrap();
         assert_eq!(info_size, 0x9c + 0x1c);
+    }
+
+    #[test]
+    fn display_descriptor_has_nonzero_physical_and_max_size() {
+        // The Mac's SLVirtualDisplayConfiguration rejects a descriptor with a
+        // zero physical size ("Invalid size in millimeters") and answers no
+        // 0x451 layout at all.
+        for d in [
+            DisplayDescriptor::static_display(3840, 2160, 60.0),
+            DisplayDescriptor::dynamic_display(1920, 1080, 60.0),
+            DisplayDescriptor::dynamic_display_with_modes(1920, 1080, 60.0),
+        ] {
+            assert!(d.physical_width_mm > 0.0, "physical width mm must be > 0");
+            assert!(d.physical_height_mm > 0.0, "physical height mm must be > 0");
+            assert!(d.max_width > 0 && d.max_height > 0);
+            assert!(d.current_mode_index < d.modes.len() as u16);
+            assert!(d.preferred_mode_index < d.modes.len() as u16);
+        }
+        // 3840x2160 at 264 dpi is ~369.45 x 207.82 mm (native's numbers).
+        let d = DisplayDescriptor::static_display(3840, 2160, 60.0);
+        assert!((d.physical_width_mm - 369.45).abs() < 0.1);
+        assert!((d.physical_height_mm - 207.82).abs() < 0.1);
     }
 
     #[test]

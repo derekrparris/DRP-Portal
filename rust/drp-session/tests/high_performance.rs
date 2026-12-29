@@ -350,7 +350,20 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
         assert_eq!(rearm2[0], 0x03, "re-arm: FramebufferUpdateRequest");
 
         if let Mode::Resize = mode {
-            // 12. The client asks for a resize with a dynamic 0x1d descriptor.
+            // 12. The client first narrows the armed/polled region to 1x1
+            //     (AutoFrameBufferUpdate + non-incremental FBUR), then asks for
+            //     a resize with a dynamic 0x1d descriptor.
+            let hold1 = read_record(&mut sock, &mut layer);
+            assert_eq!(hold1[0], 0x09, "hold: AutoFrameBufferUpdate");
+            assert_eq!(&hold1[8..16], &[0, 0, 0, 0, 0, 1, 0, 1], "hold region 1x1");
+            let hold2 = read_record(&mut sock, &mut layer);
+            assert_eq!(hold2[0], 0x03, "hold: FramebufferUpdateRequest");
+            // type(1) + incremental(1) + x(2) + y(2) + w(2) + h(2)
+            assert_eq!(
+                &hold2[2..10],
+                &[0, 0, 0, 0, 0, 1, 0, 1],
+                "hold request region 1x1"
+            );
             let req = read_record(&mut sock, &mut layer);
             assert_eq!(req[0], 0x1d, "expected SetDisplayConfiguration");
             // The spec's (M) offsets are from the start of the full message:

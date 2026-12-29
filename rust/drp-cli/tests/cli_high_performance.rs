@@ -183,7 +183,15 @@ fn spawn_server_with(answer_resize: bool) -> (u16, std::thread::JoinHandle<()>) 
         write_all(&mut sock, &records);
 
         if answer_resize {
-            // The CLI sends a dynamic 0x1d after the first frame.
+            // The CLI first narrows the armed/polled region to 1x1 (0x09 + 0x03),
+            // then sends a dynamic 0x1d after the first frame.
+            for expected in [0x09u8, 0x03u8] {
+                let lb = read_exact(&mut sock, 2);
+                let len = u16::from_be_bytes([lb[0], lb[1]]) as usize;
+                let ct = read_exact(&mut sock, len);
+                let hold = layer.decrypt(&ct).expect("decrypt hold message");
+                assert_eq!(hold[0], expected, "hold message before resize");
+            }
             let lb = read_exact(&mut sock, 2);
             let len = u16::from_be_bytes([lb[0], lb[1]]) as usize;
             let ct = read_exact(&mut sock, len);

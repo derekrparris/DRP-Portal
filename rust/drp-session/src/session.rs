@@ -1192,6 +1192,21 @@ impl Session {
                 "resize requires Apple High Performance mode".into(),
             ));
         }
+        // Narrow the armed/polled region to the single pixel at the origin
+        // first: the Mac's capture agent reads a region sized for the old
+        // display after a shrink without bounds-checking it. One pixel exists
+        // in every mode. The 0x451 answer re-arms at the new geometry.
+        self.write_all(&apple::auto_framebuffer_update(
+            self.push_interval_us,
+            0,
+            0,
+            1,
+            1,
+        ))
+        .await?;
+        self.write_all(&messages::framebuffer_update_request(false, 0, 0, 1, 1))
+            .await?;
+
         let display = DisplayDescriptor::dynamic_display(width as u32, height as u32, 60.0);
         self.write_all(&apple::set_display_configuration(&[display]))
             .await
