@@ -178,7 +178,9 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
 
         // 6. ClientInit (0xC1) → ServerInit (Apple extended name prefix)
         let client_init = read_exact(&mut sock, 1);
-        assert_eq!(client_init[0], 0xC1, "Apple ClientInit is 0xC1");
+        // 0x81 = 0x80 (extended ServerInit) | 0x01 (shared), without 0x40
+        // (session-select exchange, which this client does not implement).
+        assert_eq!(client_init[0], 0x81, "Apple ClientInit is 0x81");
         let mut w = Writer::new();
         w.u16(64).u16(32);
         PixelFormat::BGRA8888.encode(&mut w);

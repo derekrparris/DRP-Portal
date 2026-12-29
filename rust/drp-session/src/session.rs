@@ -389,12 +389,14 @@ impl Session {
         }
 
         // 5. ClientInit → ServerInit.
-        // On Apple's 003.889 the byte is 0xC1: 0x80 asks for the extended
-        // ServerInit (22-byte prefix + command bitmap), 0x40 asks for a
-        // session-select exchange when another user is at the console, 0x01
-        // is the RFB shared flag.
+        // On Apple's 003.889 the byte is 0x81: 0x80 asks for the extended
+        // ServerInit (22-byte prefix + command bitmap) and 0x01 is the RFB
+        // shared flag. We deliberately do NOT set 0x40 (session-select): that
+        // makes a Mac with another user at the console stop and wait for a
+        // session-select answer, an exchange this client does not implement.
+        // With 0x81 the Mac shares the console directly.
         let client_init = if matches!(version, ProtocolVersion::Apple3_889) {
-            0xC1u8
+            0x81u8
         } else {
             u8::from(true)
         };
