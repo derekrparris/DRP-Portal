@@ -18,6 +18,8 @@ References are cited by link for protocol facts only.
 | 2026-12-29 | [zdesk `docs/apple-vnc-889.md`](https://github.com/andrewtheguy/zdesk/blob/main/docs/apple-vnc-889.md) and zdesk source | MIT | Measured Apple 003.889 behaviour: ClientInit `0xC1`, 12-byte SetEncryption(1), `0x09` push interval in µs, `0x451` layout header, `0x3e8`/`0x3e9`/`0x3ea` packed-row codecs, `0x450` cursor STORE/SELECT, `0x1f` clipboard, 22-byte extended ServerInit prefix | No — protocol facts only, cited by link |
 | 2026-12-29 | [OpenScreens `docs/apple-screen-sharing-notes.md`](https://github.com/burakgon/OpenScreens/blob/main/docs/apple-screen-sharing-notes.md) | GPL-3.0 | ServerInit command bitmap bit ordering; MiscStatus codes; `0x0b` clipboard fetch; keyboard input source `0x1a` | **No** — protocol facts only |
 | 2026-12-29 | [libtailscale](https://github.com/tailscale/libtailscale) @ `6e39932dde8ba75d13a79281cb0792d78e74e79f` | BSD-3-Clause | Public `tailscale.h` wrapper header; `tstestcontrol` test control server for offline tailnet tests | Yes — linked as a library |
+| 2026-12-29 | [rootshell-vnc](https://github.com/kitknox/rootshell-vnc) `AppleSRPAuthenticatorTests.swift` | MIT | corecrypto-generated SRP-6a test vectors (`a`, `M1`, `K`, `M2`) used to verify our padded proof formula; confirmation that `N`, `g`, `A`, `B` are all left-padded to the modulus length in `M1` | No — test vectors only, attributed here |
+| 2026-12-29 | [marionette `apple-screen-sharing.md`](https://github.com/fisher158163/marionette/blob/main/Docs/protocol/apple-screen-sharing.md) | MIT | SRP M1 padding formula cross-check; `0x10` pointer/key block layout; `0x450` cursor semantics; `0x81`/`0xc1` ClientInit; `0x451` layout flags | No — protocol facts only |
 
 ## Rules
 

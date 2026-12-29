@@ -9,7 +9,8 @@
 //! - `x = H(salt || H(":" || P'))`
 //! - `k = H(PAD(N) || PAD(g))`, `u = H(PAD(A) || PAD(B))`
 //! - `S = (B - k*g^x)^(a + u*x) mod N`, `K = H(PAD(S))`
-//! - `M1 = H(H(N) XOR H(g) || H("") || salt || A || B || K)`
+//! - `M1 = H(H(N) XOR H(g) || H("") || salt || A || B || K)` — every group
+//!   element (`N`, `g`, `A`, `B`) is left-padded to the modulus length
 //! - `M2 = H(PAD(A) || M1 || K)`
 //! - Session wrap key: `SHA-256(K)[0..16]`
 //!
@@ -85,6 +86,10 @@ pub fn session_key(s: &BigUint, n_len: usize) -> [u8; HASH_LEN] {
 }
 
 /// `M1 = H(H(N) XOR H(g) || H("") || salt || A || B || K)` (empty identity).
+///
+/// Every group element is left-padded to the modulus length before hashing
+/// (RFC 5054 / corecrypto): `H(N)`, `H(g)`, `A` and `B` are all
+/// `PAD(·, n_len)`.
 pub fn client_proof(
     n: &BigUint,
     g: &BigUint,
@@ -92,15 +97,20 @@ pub fn client_proof(
     a: &BigUint,
     b: &BigUint,
     k: &[u8; HASH_LEN],
+    n_len: usize,
 ) -> [u8; HASH_LEN] {
-    let hn = hash(&[&n.to_bytes_be()]);
-    let hg = hash(&[&g.to_bytes_be()]);
+    let padded_n = pad(n, n_len);
+    let padded_g = pad(g, n_len);
+    let padded_a = pad(a, n_len);
+    let padded_b = pad(b, n_len);
+    let hn = hash(&[&padded_n]);
+    let hg = hash(&[&padded_g]);
     let mut xor = [0u8; HASH_LEN];
     for i in 0..HASH_LEN {
         xor[i] = hn[i] ^ hg[i];
     }
     let hi = hash(&[b""]);
-    hash(&[&xor, &hi, salt, &a.to_bytes_be(), &b.to_bytes_be(), k])
+    hash(&[&xor, &hi, salt, &padded_a, &padded_b, k])
 }
 
 /// `M2 = H(PAD(A) || M1 || K)`.
@@ -328,7 +338,7 @@ impl SrpClient {
         let s = base.modpow(&exp, &n);
 
         let k_sess = session_key(&s, n_len);
-        let m1 = client_proof(&n, &g, &challenge.salt, &big_a, &b, &k_sess);
+        let m1 = client_proof(&n, &g, &challenge.salt, &big_a, &b, &k_sess, n_len);
         let expected_m2 = server_proof(&big_a, &m1, &k_sess, n_len);
         let wrap_key = wrap_key(&k_sess);
 
@@ -461,7 +471,7 @@ mod tests {
         // S = (A * v^u)^b mod N
         let s = (a * v.modpow(&u, &n) % &n).modpow(b_priv, &n);
         let k_sess = session_key(&s, n_len);
-        let m1 = client_proof(&n, &g, &ch.salt, a, &b_pub, &k_sess);
+        let m1 = client_proof(&n, &g, &ch.salt, a, &b_pub, &k_sess, ch.n.len());
         let m2 = server_proof(a, &m1, &k_sess, n_len);
         (k_sess, m1, m2)
     }
@@ -554,5 +564,78 @@ mod tests {
         let w = wrap_key(&k);
         let d = Sha256::digest(k);
         assert_eq!(&w[..], &d[..16]);
+    }
+}
+
+#[cfg(test)]
+mod corecrypto_vector_tests {
+    //! Cross-checks our SRP-6a profile against vectors produced by
+    //! corecrypto's ccsrp client (the same code path Apple's screensharingd
+    //! uses). The vectors are from the MIT-licensed rootshell-vnc test suite
+    //! (`AppleSRPAuthenticatorTests.swift`), which pins its server to
+    //! corecrypto's output. Using them here catches profile drift (e.g.
+    //! padding of group elements in the proof) that a self-consistent mock
+    //! server cannot.
+    use super::*;
+
+    const N_HEX: &str = "AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050A37329CBB4A099ED8193E0757767A13DD52312AB4B03310DCD7F48A9DA04FD50E8083969EDB767B0CF6095179A163AB3661A05FBD5FAAAE82918A9962F0B93B855F97993EC975EEAA80D740ADBF4FF747359D041D5C33EA71D281E446B14773BCA97B43A23FB801676BD207A436C6481F1D2B9078717461A5B9D32E688F87748544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB3786160279004E57AE6AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB694B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn to_big(s: &str) -> BigUint {
+        BigUint::from_bytes_be(&unhex(s))
+    }
+
+    // (a, m1, k, m2) from corecrypto.
+    const VECTORS: [(&str, &str, &str, &str); 2] = [
+        (
+            "00d618cf7b98426dba94dd75e5fb72eb5bf566111613458702d3881a941d71fea93e3b99fbed27b19b930273c54d4a20501df11c3404cf70e4279b95fd823f699d5dd56bf4fdb0930d960c0ac7ed6d68f039e5f3e408d7ec515289e8a7cdb3c4fdafd23775797f0ea913ac65bcf2a355c4d9901613a043e88a12f387d231f0a08513a96958f84bab3ec8bb7a4e829ea1e1d7e6526a5287ade2999c554e83f86e8ff2434dc563ff780a7290b8337e9900dbb2e2254ced2f72b238ce919e176a8de51b4274c3c00b04a8f659f21b3b173c4ae066dfc9d918681f4b8bd88d6d9c7881666070da65b9341d8e6825f88ce8eea4200221469784217a022365b73d3bc6",
+            "58b2652f8f13660cbd4bbb6e9a4ced5365c4157391abb14c2e3197a85cdc5043f2a7b2990c4514a3a495945ed11e04f0843b18c029480f2fa2ff2fc831d33cf2",
+            "142259478ffa74a35f031cb832006aea488145181b637477ff3f1bd5d1f710c2baab260232c8b3d1e0651f4d7a1f6c5ec20a32438925ee3c8f360cee7173baaf",
+            "f3167a65a72e5f93c88c23a44094827f13cc90defa8570be117e06d1a504aefa40396cb417d281e3931c89789679e28af448ed95a6bf9f646f8f00613f3b7d66",
+        ),
+        (
+            "56f5e85883cf9718eb2514c683addbae5a20ac1546e8791a86cf14dd381b3a865462e1986f9c340d9d19942d3028e5fd303e38573cb18d26fdac427238d6dbee9616d1baee9ac62c46aa56e57d4af71aac06cf910e1fff7613dc6303ffbab7af6a96822267a50620113150688f0d7741c4d36519d149d7ef9de1c8ca974b401f0f45cc139ff1c78717172faa309b4de0179479150dcfbd498e81f141f835f02d321052e3445f1d56da4edff98467d1fec5aa2dbea06681283c44e284c080477ff9ec764ba3deececeff9998799e1164faf6f094cdcb5b40e8a0772199dd8d778781de8440edaa92c4f3e8b5e19b9e7af1b134e5e2c8cfd206c680f407eae2d47",
+            "a6149f3e3c6f229fabddb0d6073943f1136328ea2fc595c0aff56bd9c5632730d253a66855c59a875011460038fca4e5077df76fd3556800187b646b2c1ee3ee",
+            "336dcabc2917b31d476abf699b0ce70e2cc0132407d478c61e7d1b3dbc5114aad0b1f87e24018c31fa22d0a3aecec20c16ed7e0e179b554eb626cae5eb4f2c0e",
+            "8d248c05bc0f7fe126be9a440082416d5706359d1f46e419adb890ea4d66abd3d373acdf88f0bd843aa44f098fdd499ae8d5c47f62b16e925846e9097f4df8a7",
+        ),
+    ];
+
+    #[test]
+    fn matches_corecrypto_ccsrp_vectors() {
+        let n = BigUint::from_bytes_be(&unhex(N_HEX));
+        let g = BigUint::from(2u32);
+        let n_len = n.to_bytes_be().len();
+        // TestSRPServer: salt = 1...8, stretched password = "pass", b = ab54a98ceb1f0ad2.
+        let salt: Vec<u8> = (1u8..=8).collect();
+        // The fixture passes the already-stretched password bytes ("pass") straight
+        // into x = H(salt || H(":" || stretched)).
+        let stretched: &[u8] = b"pass";
+        let x = BigUint::from_bytes_be(&hash(&[&salt, &hash(&[b":", stretched])]));
+        let b_priv = BigUint::from_bytes_be(&[0xab, 0x54, 0xa9, 0x8c, 0xeb, 0x1f, 0x0a, 0xd2]);
+        let v = g.modpow(&x, &n);
+        let k_mult = multiplier(&n, &g, n_len);
+        let b_pub = (k_mult * v.clone() + g.modpow(&b_priv, &n)) % &n;
+
+        for (a_hex, m1_hex, k_hex, m2_hex) in VECTORS {
+            let a = to_big(a_hex);
+            let u = scrambling(&a, &b_pub, n_len);
+            // Server side: S = (A * v^u)^b mod N
+            let s = (a.clone() * v.modpow(&u, &n) % &n).modpow(&b_priv, &n);
+            let k_sess = session_key(&s, n_len);
+            assert_eq!(k_sess.to_vec(), unhex(k_hex), "K mismatch");
+
+            // Client proof with padded N, g, A, B.
+            let m1 = client_proof(&n, &g, &salt, &a, &b_pub, &k_sess, n_len);
+            assert_eq!(m1.to_vec(), unhex(m1_hex), "M1 mismatch");
+
+            let m2 = server_proof(&a, &m1, &k_sess, n_len);
+            assert_eq!(m2.to_vec(), unhex(m2_hex), "M2 mismatch");
+        }
     }
 }
