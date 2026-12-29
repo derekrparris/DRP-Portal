@@ -88,3 +88,9 @@ Channel-value analysis of the capture settles the `0x3ea` layout question: all
 The 1.0 fps seen on that run was our own `0x09` AutoFrameBufferUpdate interval
 (1,000,000 us, the native media-mode value); the Phase 4 framebuffer path now
 arms at 0.
+
+Live High Performance benchmark against the Mac Studio (release build,
+`drp bench 127.0.0.1 --high-performance --frames 300`, 3840x2160): **300 frames
+in 2.242 s = 133.8 fps**. That clears the Phase 4 exit criterion (30+ fps on
+LAN). The earlier 10.3 fps was a debug build; the release build also has ARMv8
+AES enabled for the record layer and the Vec-based ZlibStream.
