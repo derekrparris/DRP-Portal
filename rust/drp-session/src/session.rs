@@ -442,10 +442,12 @@ impl Session {
 
             // Encrypted preface: SetDisplayConfiguration → SetEncodings →
             // SetPixelFormat → arm the sender (0x09) + non-incremental FBUR.
+            // High Performance always advertises the Apple encodings we decode.
             let display = DisplayDescriptor::static_display(width as u32, height as u32, 60.0);
             self.write_all(&apple::set_display_configuration(&[display]))
                 .await?;
-            self.write_all(&messages::set_encodings(&options.encodings))
+            let hp_encodings = apple::high_performance_encodings();
+            self.write_all(&messages::set_encodings(&hp_encodings))
                 .await?;
             self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
                 .await?;

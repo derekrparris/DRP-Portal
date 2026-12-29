@@ -253,3 +253,55 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for RecordWriter<W> {
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn prefix_reader_yields_prefix_then_inner() {
+        let mut r = PrefixReader::new(b"hello ".to_vec(), &b"world"[..]);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn record_roundtrip_through_adapters() {
+        let wrap = [0x11u8; 16];
+        let key = [0x22u8; 16];
+        let iv = [0x33u8; 16];
+        let rekey = drp_protocol::record_layer::Rekey {
+            generation: 1,
+            encrypted_key: drp_protocol::record_layer::ecb_encrypt_block(&wrap, &key),
+            encrypted_iv: drp_protocol::record_layer::ecb_encrypt_block(&wrap, &iv),
+        }
+        .encode();
+        let mut client_layer = RecordLayer::new(wrap);
+        client_layer.apply_rekey(&rekey).unwrap();
+        let mut server_layer = RecordLayer::new(wrap);
+        server_layer.apply_rekey(&rekey).unwrap();
+
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        let client_layer = Arc::new(Mutex::new(client_layer));
+        let server_layer = Arc::new(Mutex::new(server_layer));
+
+        let mut writer = RecordWriter::new(&mut client_io, Arc::clone(&client_layer));
+        let mut reader = RecordReader::new(server_io, Arc::clone(&server_layer));
+
+        // Write two messages (each flushed → one record).
+        use tokio::io::AsyncWriteExt;
+        writer.write_all(b"first message").await.unwrap();
+        writer.flush().await.unwrap();
+        writer.write_all(b"second").await.unwrap();
+        writer.flush().await.unwrap();
+        writer.shutdown().await.unwrap();
+
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"first messagesecond");
+        assert_eq!(client_layer.lock().unwrap().sequences().0, 2);
+        assert_eq!(server_layer.lock().unwrap().sequences().1, 2);
+    }
+}

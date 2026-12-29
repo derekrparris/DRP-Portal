@@ -42,6 +42,40 @@ pub mod viewer_capability {
     pub const OBSERVED_BITS: &[usize] = &[0, 2, 3, 20, 30, 31, 32, 35, 81];
 }
 
+/// The encodings a High Performance session advertises, in preference order.
+///
+/// Every entry is decoded or deliberately handled by `drp-session` (the
+/// conformance rule: never advertise an encoding you cannot decode):
+/// - Apple still-image codecs `0x3ea` (16-bit) > `0x3e9` (4-bit) > `0x3e8` (1-bit)
+/// - standard `ZRLE`, `RAW`, `HEXTILE`, `COPY_RECT`, `ZLIB`, `CURSOR`, `DESKTOP_SIZE`
+/// - Apple metadata: `0x44c` cursor pos, `0x44d` display info, `0x44f` rekey,
+///   `0x450` cursor, `0x451` display layout, `0x453` vendor keysyms,
+///   `0x455` keyboard source, `0x456` device info, `0x3f2` media announce
+pub fn high_performance_encodings() -> Vec<i32> {
+    use crate::messages::encoding;
+    vec![
+        encoding::APPLE_ZLIB_16BIT,
+        encoding::APPLE_ZLIB_8BIT,
+        encoding::APPLE_ZLIB_4BIT,
+        encoding::ZRLE,
+        encoding::ZLIB,
+        encoding::HEXTILE,
+        encoding::COPY_RECT,
+        encoding::RAW,
+        encoding::DESKTOP_SIZE,
+        encoding::CURSOR,
+        encoding::APPLE_CURSOR_POS,
+        encoding::APPLE_DISPLAY_INFO,
+        encoding::APPLE_ENCRYPTION_INFO,
+        encoding::APPLE_CURSOR,
+        encoding::APPLE_DISPLAY_LAYOUT,
+        encoding::APPLE_VENDOR_KEYSYMS,
+        encoding::APPLE_KEYBOARD_SOURCE,
+        encoding::APPLE_DEVICE_INFO,
+        encoding::APPLE_MEDIA_ANNOUNCE,
+    ]
+}
+
 /// `0x12` SetEncryption command 1 (start encryption, AES-128 method 1).
 ///
 /// Full byte form observed on the wire: `12 00 0001 0001 0001 00000001`
@@ -565,6 +599,42 @@ mod tests {
         let region = &msg[d_start + 2..d_start + 2 + 120];
         assert!(region.starts_with(b"Screen Sharing Virtual Display"));
         assert_eq!(region[30], 0);
+    }
+
+    #[test]
+    fn high_performance_encodings_cover_apple_and_standard() {
+        let encs = high_performance_encodings();
+        use crate::messages::encoding;
+        for required in [
+            encoding::APPLE_ZLIB_16BIT,
+            encoding::APPLE_ZLIB_8BIT,
+            encoding::APPLE_ZLIB_4BIT,
+            encoding::ZRLE,
+            encoding::ZLIB,
+            encoding::HEXTILE,
+            encoding::COPY_RECT,
+            encoding::RAW,
+            encoding::DESKTOP_SIZE,
+            encoding::CURSOR,
+            encoding::APPLE_CURSOR_POS,
+            encoding::APPLE_DISPLAY_INFO,
+            encoding::APPLE_ENCRYPTION_INFO,
+            encoding::APPLE_CURSOR,
+            encoding::APPLE_DISPLAY_LAYOUT,
+            encoding::APPLE_VENDOR_KEYSYMS,
+            encoding::APPLE_KEYBOARD_SOURCE,
+            encoding::APPLE_DEVICE_INFO,
+            encoding::APPLE_MEDIA_ANNOUNCE,
+        ] {
+            assert!(encs.contains(&required), "missing encoding {required:#x}");
+        }
+        // Must not advertise the MVS codec (0x3f3) we don't decode.
+        assert!(!encs.contains(&encoding::APPLE_MVS));
+        // No duplicates.
+        let mut sorted = encs.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), encs.len());
     }
 
     #[test]

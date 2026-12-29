@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::Framebuffer;
-use drp_protocol::messages::encoding;
 use drp_session::session::{ConnectOptions, Session, SessionEvent};
 use drp_session::transport::{self, TransportKind};
 use drp_tailscale::{BackendState, Node, NodeConfig};
@@ -125,23 +124,6 @@ fn options_from(args: &Args) -> ConnectOptions {
     };
     if args.high_performance {
         options.high_performance = true;
-        options.encodings = vec![
-            encoding::APPLE_ZLIB_16BIT,
-            encoding::APPLE_ZLIB_8BIT,
-            encoding::APPLE_ZLIB_4BIT,
-            encoding::ZRLE,
-            encoding::RAW,
-            encoding::DESKTOP_SIZE,
-            encoding::CURSOR,
-            encoding::APPLE_CURSOR,
-            encoding::APPLE_DISPLAY_LAYOUT,
-            encoding::APPLE_VENDOR_KEYSYMS,
-            encoding::APPLE_KEYBOARD_SOURCE,
-            encoding::APPLE_DEVICE_INFO,
-            encoding::APPLE_CURSOR_POS,
-            encoding::APPLE_DISPLAY_INFO,
-            encoding::APPLE_MEDIA_ANNOUNCE,
-        ];
     }
     options
 }

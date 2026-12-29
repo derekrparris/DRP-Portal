@@ -10,7 +10,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::TileUpdate;
-use drp_protocol::messages::encoding;
 use drp_session::session::{ConnectOptions, Session, SessionEvent, SessionState};
 use drp_session::transport::TransportKind;
 
@@ -257,29 +256,11 @@ fn to_connect_options(o: &ConnectOptionsFfi) -> ConnectOptions {
         transport,
         ..ConnectOptions::default()
     };
-    // Quality preset: High Performance asks for Apple High Performance mode and
-    // advertises the Apple still-image codecs we decode (0x3ea > 0x3e9 > 0x3e8)
-    // ahead of ZRLE. Balanced/Low Bandwidth use the standard RFB encodings.
+    // Quality preset: High Performance asks for Apple High Performance mode
+    // (the session then advertises the Apple encodings it can decode).
     match o.quality {
         QualityPreset::HighPerformance => {
             options.high_performance = true;
-            options.encodings = vec![
-                encoding::APPLE_ZLIB_16BIT,
-                encoding::APPLE_ZLIB_8BIT,
-                encoding::APPLE_ZLIB_4BIT,
-                encoding::ZRLE,
-                encoding::RAW,
-                encoding::DESKTOP_SIZE,
-                encoding::CURSOR,
-                encoding::APPLE_CURSOR,
-                encoding::APPLE_DISPLAY_LAYOUT,
-                encoding::APPLE_VENDOR_KEYSYMS,
-                encoding::APPLE_KEYBOARD_SOURCE,
-                encoding::APPLE_DEVICE_INFO,
-                encoding::APPLE_CURSOR_POS,
-                encoding::APPLE_DISPLAY_INFO,
-                encoding::APPLE_MEDIA_ANNOUNCE,
-            ];
         }
         QualityPreset::Balanced | QualityPreset::LowBandwidth => {}
     }
