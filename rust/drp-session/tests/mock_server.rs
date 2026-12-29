@@ -68,6 +68,22 @@ async fn mock_server(password: &'static str) -> (u16, tokio::task::JoinHandle<()
         msg.u16(0).u16(0).u16(4).u16(4).i32(encoding::ZRLE);
         msg.u32(compressed.len() as u32).bytes(&compressed);
         sock.write_all(&msg.into_vec()).await.unwrap();
+
+        // A second update using zlib (0x06), which must use its OWN deflate
+        // stream (not the ZRLE one). Pixels: 4x4 solid BGRA (90, 80, 70, 255).
+        let mut zlib_raw = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            zlib_raw.extend_from_slice(&[90, 80, 70, 255]);
+        }
+        let mut enc2 = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc2.write_all(&zlib_raw).unwrap();
+        let compressed2 = enc2.finish().unwrap();
+        let mut msg2 = Writer::new();
+        msg2.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+        msg2.u16(0).u16(0).u16(4).u16(4).i32(encoding::ZLIB);
+        msg2.u32(compressed2.len() as u32).bytes(&compressed2);
+        sock.write_all(&msg2.into_vec()).await.unwrap();
+
         // Keep the socket open briefly so the client can read.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     });
@@ -140,5 +156,43 @@ async fn wrong_password_is_rejected() {
         matches!(err, drp_session::session::SessionError::AuthRejected(_)),
         "got {err:?}"
     );
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn zrle_and_zlib_use_separate_deflate_streams() {
+    let (port, server) = mock_server("hunter2").await;
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        credentials: drp_protocol::auth::Credentials {
+            username: String::new(),
+            password: "hunter2".into(),
+        },
+        auth_preference: drp_protocol::auth::AuthPreference::VncPassword,
+        transport: TransportKind::Tcp,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+
+    let mut frames = 0;
+    for _ in 0..10 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        frames += session
+            .take_events()
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Frame))
+            .count();
+        if frames >= 2 {
+            break;
+        }
+    }
+    assert_eq!(frames, 2, "expected the ZRLE and zlib updates");
+    // The zlib (0x06) rectangle decoded from its own stream overwrote the frame.
+    assert_eq!(&session.framebuffer.pixels()[..4], &[90, 80, 70, 255]);
     let _ = server.await;
 }

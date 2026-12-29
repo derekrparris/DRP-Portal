@@ -171,7 +171,10 @@ pub struct Session {
     state: SessionState,
     pub info: Option<SessionInfo>,
     pub framebuffer: Framebuffer,
+    /// Persistent zlib stream for ZRLE (0x10) rectangles.
     zlib: ZlibStream,
+    /// Persistent zlib stream for zlib (0x06) rectangles — separate from ZRLE's.
+    zlib_plain: ZlibStream,
     pixel_format: PixelFormat,
     events: Vec<SessionEvent>,
     /// Apple High Performance record layer, installed once the `0x44f` rekey
@@ -224,6 +227,7 @@ impl Session {
             info: None,
             framebuffer: Framebuffer::new(1, 1),
             zlib: ZlibStream::new(),
+            zlib_plain: ZlibStream::new(),
             pixel_format: PixelFormat::BGRA8888,
             events,
             record_layer: None,
@@ -886,7 +890,7 @@ impl Session {
                     &mut self.framebuffer,
                     &self.pixel_format,
                     rect,
-                    &mut self.zlib,
+                    &mut self.zlib_plain,
                     &data,
                 )?;
                 Ok(RectOutcome::Pixels)
