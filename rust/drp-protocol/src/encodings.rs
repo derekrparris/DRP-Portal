@@ -5,8 +5,6 @@
 //! All decoders write into a [`Framebuffer`] and mark the touched tiles dirty.
 //! ZRLE and zlib share one persistent zlib stream per connection.
 
-use std::collections::VecDeque;
-
 use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::framebuffer::{Framebuffer, Rect};
@@ -22,7 +20,11 @@ const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
 /// Each rectangle supplies its own payload; `begin` resets the per-call cursor.
 pub struct ZlibStream {
     decompress: Decompress,
-    out: VecDeque<u8>,
+    /// Decompressed bytes not yet taken. `out[out_pos..]` is pending.
+    out: Vec<u8>,
+    out_pos: usize,
+    /// Reusable decompression scratch buffer (avoids a 64 KiB alloc per call).
+    scratch: Vec<u8>,
     input: Vec<u8>,
     consumed: usize,
 }
@@ -37,7 +39,9 @@ impl ZlibStream {
     pub fn new() -> Self {
         Self {
             decompress: Decompress::new(true),
-            out: VecDeque::new(),
+            out: Vec::new(),
+            out_pos: 0,
+            scratch: vec![0u8; 64 * 1024],
             input: Vec::new(),
             consumed: 0,
         }
@@ -67,17 +71,16 @@ impl ZlibStream {
     }
 
     /// Pull from the current payload until at least `n` decompressed bytes
-    /// are buffered.
+    /// are pending.
     fn ensure(&mut self, n: usize) -> Result<()> {
-        let mut scratch = vec![0u8; 64 * 1024];
-        while self.out.len() < n {
+        while self.out.len() - self.out_pos < n {
             let before_in = self.decompress.total_in();
             let before_out = self.decompress.total_out();
             let status = self
                 .decompress
                 .decompress(
                     &self.input[self.consumed..],
-                    &mut scratch,
+                    &mut self.scratch,
                     FlushDecompress::None,
                 )
                 .map_err(|e| WireError::Invalid(format!("zlib: {e}")))?;
@@ -85,9 +88,9 @@ impl ZlibStream {
             // `total_in` is cumulative for the whole stream, so take the delta
             // to advance the offset into this payload.
             let consumed_now = (self.decompress.total_in() - before_in) as usize;
-            self.out.extend(&scratch[..produced]);
+            self.out.extend_from_slice(&self.scratch[..produced]);
             self.consumed += consumed_now;
-            if self.out.len() > MAX_DECOMPRESSED {
+            if self.out.len() - self.out_pos > MAX_DECOMPRESSED {
                 return Err(WireError::Invalid("zlib expansion limit exceeded".into()));
             }
             if produced == 0 && consumed_now == 0 {
@@ -96,7 +99,7 @@ impl ZlibStream {
                         "zlib stream ended before data was complete".into(),
                     )),
                     _ => Err(WireError::UnexpectedEof {
-                        need: n - self.out.len(),
+                        need: n - (self.out.len() - self.out_pos),
                         have: 0,
                     }),
                 };
@@ -107,7 +110,17 @@ impl ZlibStream {
 
     fn take(&mut self, n: usize) -> Result<Vec<u8>> {
         self.ensure(n)?;
-        Ok(self.out.drain(..n).collect())
+        let out = self.out[self.out_pos..self.out_pos + n].to_vec();
+        self.out_pos += n;
+        if self.out_pos == self.out.len() {
+            self.out.clear();
+            self.out_pos = 0;
+        } else if self.out_pos >= 64 * 1024 {
+            // Compact occasionally so the buffer does not grow unboundedly.
+            self.out.drain(..self.out_pos);
+            self.out_pos = 0;
+        }
+        Ok(out)
     }
 
     /// Pull exactly `n` decompressed bytes from the current payload.

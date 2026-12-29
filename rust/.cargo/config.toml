@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# Enable the `aes` crate's ARMv8 Cryptography Extensions backend on Apple aarch64.
+# The crate only compiles its hardware-AES module when this cfg is set; without
+# it the pure-Rust bitsliced fallback is ~13x slower (185 ms vs 13.8 ms for a
+# 16.6 MB record-layer payload on an M-series Mac).
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "aes_armv8"]
+
+[target.aarch64-apple-ios]
+rustflags = ["--cfg", "aes_armv8"]
+
+[target.aarch64-apple-ios-sim]
+rustflags = ["--cfg", "aes_armv8"]

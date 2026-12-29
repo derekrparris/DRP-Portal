@@ -640,7 +640,9 @@ pub fn decode_apple_16bit(
     let total = row_bytes * rect.height;
     zlib.begin(payload);
     let data = zlib.take_bytes(total)?;
-    let mut bgra = vec![0u8; rect.width * rect.height * 4];
+    // Convert one row at a time into a reused row buffer and write it straight
+    // into the framebuffer (avoids a full-frame 4x allocation per rectangle).
+    let mut row_out = vec![0u8; rect.width * 4];
     for y in 0..rect.height {
         let row = &data[y * row_bytes..(y + 1) * row_bytes];
         for x in 0..rect.width {
@@ -649,14 +651,14 @@ pub fn decode_apple_16bit(
             let r5 = ((px >> 10) & 0x1f) as u8;
             let g5 = ((px >> 5) & 0x1f) as u8;
             let b5 = (px & 0x1f) as u8;
-            let i = (y * rect.width + x) * 4;
-            bgra[i] = (b5 << 3) | (b5 >> 2);
-            bgra[i + 1] = (g5 << 3) | (g5 >> 2);
-            bgra[i + 2] = (r5 << 3) | (r5 >> 2);
-            bgra[i + 3] = 255;
+            let i = x * 4;
+            row_out[i] = (b5 << 3) | (b5 >> 2);
+            row_out[i + 1] = (g5 << 3) | (g5 >> 2);
+            row_out[i + 2] = (r5 << 3) | (r5 >> 2);
+            row_out[i + 3] = 255;
         }
+        fb.put_row(rect.x, rect.y + y, &row_out);
     }
-    fb.put_rect(rect.x, rect.y, rect.width, rect.height, &bgra);
     fb.mark_dirty(rect);
     Ok(())
 }
