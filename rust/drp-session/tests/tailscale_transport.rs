@@ -16,6 +16,15 @@ use drp_session::session::{ConnectOptions, Session, SessionEvent};
 use drp_session::transport::{self, TransportKind};
 use drp_tailscale::{Node, NodeConfig};
 use drp_tailscale_testkit::control_url;
+
+/// Both tests touch the process-wide tailscale node (`set_tailscale_node` /
+/// `clear_tailscale_node`), so they must not run concurrently.
+static NODE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+async fn lock_node() -> tokio::sync::MutexGuard<'static, ()> {
+    NODE_LOCK.lock().await
+}
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
@@ -101,6 +110,7 @@ fn start_node(dir: &tempfile::TempDir, hostname: &str) -> Node {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rfb_session_over_tailscale_transport() {
+    let _guard = lock_node().await;
     let dir_srv = tempfile::tempdir().unwrap();
     let dir_cli = tempfile::tempdir().unwrap();
     let server_node = start_node(&dir_srv, "drp-rfb-server");
@@ -164,6 +174,7 @@ async fn rfb_session_over_tailscale_transport() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tailscale_transport_without_node_is_unavailable() {
+    let _guard = lock_node().await;
     transport::clear_tailscale_node();
     let options = ConnectOptions {
         host: "100.64.0.1".into(),
