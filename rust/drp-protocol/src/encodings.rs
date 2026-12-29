@@ -96,6 +96,11 @@ impl ZlibStream {
         Ok(self.out.drain(..n).collect())
     }
 
+    /// Pull exactly `n` decompressed bytes from the current payload.
+    pub fn take_bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+        self.take(n)
+    }
+
     fn take_u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }

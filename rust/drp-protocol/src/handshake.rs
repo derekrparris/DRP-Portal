@@ -257,28 +257,102 @@ pub struct ServerInit {
     pub width: u16,
     pub height: u16,
     pub pixel_format: PixelFormat,
+    /// Desktop name (for Apple's extended ServerInit, the UTF-8 name after the
+    /// 22-byte structure prefix).
     pub name: String,
+    /// Apple extended ServerInit only: the u32 session flags word.
+    pub apple_flags: Option<u32>,
+    /// Apple extended ServerInit only: the 16-byte bitmap of client message
+    /// types the Mac accepts (bit `7 - t % 8` of byte `t / 8` for type `t`).
+    pub apple_commands: Option<[u8; 16]>,
 }
+
+/// Length of the Apple extended ServerInit prefix: `u16 0 || u32 flags ||
+/// byte[16] capability bitmap`.
+pub const APPLE_SERVER_INIT_PREFIX_LEN: usize = 22;
 
 impl ServerInit {
     pub fn parse(r: &mut Reader<'_>) -> Result<Self> {
         let width = r.u16()?;
         let height = r.u16()?;
         let pixel_format = PixelFormat::parse(r)?;
-        let name = r.u32_string()?;
-        Ok(Self {
-            width,
-            height,
-            pixel_format,
-            name,
-        })
+        let raw_name = r.u32_bytes()?.to_vec();
+        Ok(Self::from_raw_name(width, height, pixel_format, &raw_name))
+    }
+
+    /// Split the raw ServerInit name bytes: on Apple's `003.889` the field is
+    /// `u16 0 || u32 flags || byte[16] command bitmap || UTF-8 name`. Anything
+    /// that is not shaped like that is just a name.
+    pub fn from_raw_name(
+        width: u16,
+        height: u16,
+        pixel_format: PixelFormat,
+        raw_name: &[u8],
+    ) -> Self {
+        let is_apple_extended =
+            raw_name.len() >= APPLE_SERVER_INIT_PREFIX_LEN && raw_name[0] == 0 && raw_name[1] == 0;
+        if is_apple_extended {
+            let apple_flags =
+                u32::from_be_bytes([raw_name[2], raw_name[3], raw_name[4], raw_name[5]]);
+            let mut apple_commands = [0u8; 16];
+            apple_commands.copy_from_slice(&raw_name[6..22]);
+            let name = String::from_utf8_lossy(&raw_name[22..]).into_owned();
+            Self {
+                width,
+                height,
+                pixel_format,
+                name,
+                apple_flags: Some(apple_flags),
+                apple_commands: Some(apple_commands),
+            }
+        } else {
+            Self {
+                width,
+                height,
+                pixel_format,
+                name: String::from_utf8_lossy(raw_name).into_owned(),
+                apple_flags: None,
+                apple_commands: None,
+            }
+        }
+    }
+
+    /// True when the server sent an Apple extended ServerInit (22-byte prefix).
+    pub fn is_apple_extended(&self) -> bool {
+        self.apple_commands.is_some()
+    }
+
+    /// Whether the Mac's command bitmap lists client message type `t`.
+    pub fn supports_client_message(&self, t: u8) -> bool {
+        match &self.apple_commands {
+            Some(bitmap) => {
+                let byte = (t / 8) as usize;
+                byte < bitmap.len() && (bitmap[byte] & (0x80 >> (t % 8))) != 0
+            }
+            None => false,
+        }
+    }
+
+    /// The raw name field bytes (for encoding back to the wire).
+    pub fn raw_name(&self) -> Vec<u8> {
+        match (&self.apple_commands, self.apple_flags) {
+            (Some(bitmap), Some(flags)) => {
+                let mut out = Vec::with_capacity(APPLE_SERVER_INIT_PREFIX_LEN + self.name.len());
+                out.extend_from_slice(&[0, 0]);
+                out.extend_from_slice(&flags.to_be_bytes());
+                out.extend_from_slice(bitmap);
+                out.extend_from_slice(self.name.as_bytes());
+                out
+            }
+            _ => self.name.as_bytes().to_vec(),
+        }
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u16(self.width).u16(self.height);
         self.pixel_format.encode(&mut w);
-        w.u32_string(&self.name);
+        w.u32_bytes(&self.raw_name());
         w.into_vec()
     }
 }
@@ -390,10 +464,59 @@ mod tests {
             height: 1440,
             pixel_format: PixelFormat::BGRA8888,
             name: "Derek's Mac".into(),
+            apple_flags: None,
+            apple_commands: None,
         };
         let v = si.encode();
         let mut r = Reader::new(&v);
         assert_eq!(ServerInit::parse(&mut r).unwrap(), si);
+    }
+
+    #[test]
+    fn apple_extended_server_init_splits_name_and_bitmap() {
+        // Observed: 22-byte prefix (u16 0, u32 flags, 16-byte bitmap) + name.
+        // flags 0x52 -> up to 2 virtual displays (flags >> 5); bitmap bf f6 e7 2f ec.
+        let mut raw = vec![0u8, 0, 0, 0, 0, 0x52];
+        raw.extend_from_slice(&[0xbf, 0xf6, 0xe7, 0x2f, 0xec]);
+        raw.extend_from_slice(&[0u8; 11]);
+        raw.extend_from_slice(b"Derek's Mac Studio");
+        let si = ServerInit::from_raw_name(1920, 1080, PixelFormat::BGRA8888, &raw);
+        assert!(si.is_apple_extended());
+        assert_eq!(si.apple_flags, Some(0x52));
+        assert_eq!(si.name, "Derek's Mac Studio");
+        // Bitmap: type t is bit 7 - t % 8 of byte t / 8.
+        // 0xbf = 1011_1111 -> types 0,2,3,4,5,6,7 present; type 1 absent.
+        assert!(si.supports_client_message(0x1d)); // SetDisplayConfiguration
+        assert!(si.supports_client_message(0x1c)); // MediaStreamOptions
+        assert!(si.supports_client_message(0x12)); // SetEncryption
+        assert!(si.supports_client_message(0x21)); // ViewerInfo
+        assert!(!si.supports_client_message(0x01));
+        // Round-trips through encode/parse.
+        let encoded = si.encode();
+        let mut r = Reader::new(&encoded);
+        let parsed = ServerInit::parse(&mut r).unwrap();
+        assert_eq!(parsed.name, si.name);
+        assert_eq!(parsed.apple_commands, si.apple_commands);
+        assert_eq!(parsed.apple_flags, si.apple_flags);
+    }
+
+    #[test]
+    fn plain_server_init_is_not_apple_extended() {
+        let si = ServerInit {
+            width: 4,
+            height: 4,
+            pixel_format: PixelFormat::BGRA8888,
+            name: "Mock Mac".into(),
+            apple_flags: None,
+            apple_commands: None,
+        };
+        assert!(!si.is_apple_extended());
+        assert!(!si.supports_client_message(0x1d));
+        let encoded = si.encode();
+        let mut r = Reader::new(&encoded);
+        let parsed = ServerInit::parse(&mut r).unwrap();
+        assert_eq!(parsed.name, "Mock Mac");
+        assert!(parsed.apple_commands.is_none());
     }
 
     #[test]

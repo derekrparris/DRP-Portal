@@ -17,5 +17,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+md-5.workspace = true
+num-bigint.workspace = true
 tempfile = "3"
 drp-tailscale-testkit = { path = "../drp-tailscale-testkit", version = "0.1.0" }

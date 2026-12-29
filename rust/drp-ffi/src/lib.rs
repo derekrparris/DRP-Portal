@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::TileUpdate;
+use drp_protocol::messages::encoding;
 use drp_session::session::{ConnectOptions, Session, SessionEvent, SessionState};
 use drp_session::transport::TransportKind;
 
@@ -102,6 +103,16 @@ pub struct TileUpdateFfi {
     pub bgra: Vec<u8>,
 }
 
+/// A cursor shape update (RichCursor `-239` or Apple `0x450`).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CursorUpdateFfi {
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
 /// Events delivered to Swift.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum SessionEventFfi {
@@ -123,6 +134,9 @@ pub enum SessionEventFfi {
     Resize {
         width: u16,
         height: u16,
+    },
+    Cursor {
+        cursor: CursorUpdateFfi,
     },
     Error {
         message: String,
@@ -199,7 +213,7 @@ fn to_connect_options(o: &ConnectOptionsFfi) -> ConnectOptions {
         TransportConfig::Direct => TransportKind::Tcp,
         TransportConfig::Tailscale => TransportKind::Tailscale,
     };
-    ConnectOptions {
+    let mut options = ConnectOptions {
         host: o.host.clone(),
         port: o.port,
         credentials: Credentials {
@@ -209,7 +223,34 @@ fn to_connect_options(o: &ConnectOptionsFfi) -> ConnectOptions {
         auth_preference,
         transport,
         ..ConnectOptions::default()
+    };
+    // Quality preset: High Performance asks for Apple High Performance mode and
+    // advertises the Apple still-image codecs we decode (0x3ea > 0x3e9 > 0x3e8)
+    // ahead of ZRLE. Balanced/Low Bandwidth use the standard RFB encodings.
+    match o.quality {
+        QualityPreset::HighPerformance => {
+            options.high_performance = true;
+            options.encodings = vec![
+                encoding::APPLE_ZLIB_16BIT,
+                encoding::APPLE_ZLIB_8BIT,
+                encoding::APPLE_ZLIB_4BIT,
+                encoding::ZRLE,
+                encoding::RAW,
+                encoding::DESKTOP_SIZE,
+                encoding::CURSOR,
+                encoding::APPLE_CURSOR,
+                encoding::APPLE_DISPLAY_LAYOUT,
+                encoding::APPLE_VENDOR_KEYSYMS,
+                encoding::APPLE_KEYBOARD_SOURCE,
+                encoding::APPLE_DEVICE_INFO,
+                encoding::APPLE_CURSOR_POS,
+                encoding::APPLE_DISPLAY_INFO,
+                encoding::APPLE_MEDIA_ANNOUNCE,
+            ];
+        }
+        QualityPreset::Balanced | QualityPreset::LowBandwidth => {}
     }
+    options
 }
 
 fn tiles_from(fb: &mut drp_protocol::framebuffer::Framebuffer) -> Vec<TileUpdateFfi> {
@@ -329,6 +370,15 @@ async fn run_session(
                 SessionEvent::Resize(width, height) => {
                     listener.on_event(SessionEventFfi::Resize { width, height })
                 }
+                SessionEvent::Cursor(c) => listener.on_event(SessionEventFfi::Cursor {
+                    cursor: CursorUpdateFfi {
+                        hotspot_x: c.hotspot_x as u32,
+                        hotspot_y: c.hotspot_y as u32,
+                        width: c.width as u32,
+                        height: c.height as u32,
+                        bgra: c.bgra,
+                    },
+                }),
                 SessionEvent::State(s) => {
                     listener.on_event(SessionEventFfi::State { state: s.into() })
                 }

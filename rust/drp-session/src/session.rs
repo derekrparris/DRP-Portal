@@ -5,18 +5,27 @@
 //! then runs a message loop that decodes framebuffer updates into a
 //! [`Framebuffer`] and emits events.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use drp_protocol::apple::{self, DisplayDescriptor};
+use drp_protocol::apple_encodings::{
+    self, AppleCodecStreams, AppleCursor, AppleCursorBitmap, ClipboardSend, DeviceInfo,
+    DisplayLayout, KeyboardInputSource, MediaStreamAnnounce, MiscStatus, VendorKeysyms,
+};
 use drp_protocol::auth::{self, AuthError, AuthMethod, AuthPreference, Credentials};
 use drp_protocol::encodings::{self, ZlibStream};
 use drp_protocol::framebuffer::{Framebuffer, Rect};
 use drp_protocol::handshake::{
-    self, PixelFormat, ProtocolVersion, SecurityResult, SecurityType, SecurityTypes, ServerInit,
+    PixelFormat, ProtocolVersion, SecurityResult, SecurityType, SecurityTypes, ServerInit,
 };
 use drp_protocol::messages::{self, RectHeader, encoding};
+use drp_protocol::record_layer::{BLOCK, RecordLayer, Rekey};
 use drp_protocol::wire::{Reader, WireError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::record_io::{PrefixReader, RecordReader, RecordWriter};
 use crate::transport::{self, Connection, TransportError, TransportKind};
 
 /// High-level session state surfaced to the UI.
@@ -58,6 +67,10 @@ pub struct ConnectOptions {
     pub connect_timeout: Duration,
     /// Encodings to advertise, in preference order.
     pub encodings: Vec<i32>,
+    /// Ask for Apple Screen Sharing High Performance mode (RFB 003.889 + the
+    /// `0x44f` rekey / AES-128-CBC record layer) when the server offers it.
+    /// Ignored on non-Apple servers.
+    pub high_performance: bool,
 }
 
 impl Default for ConnectOptions {
@@ -78,6 +91,7 @@ impl Default for ConnectOptions {
                 encoding::DESKTOP_SIZE,
                 encoding::CURSOR,
             ],
+            high_performance: false,
         }
     }
 }
@@ -124,11 +138,23 @@ pub enum SessionEvent {
     Clipboard(String),
     /// The server asked for a desktop resize.
     Resize(u16, u16),
+    /// The cursor shape changed (RichCursor `-239` or Apple `0x450`).
+    Cursor(encodings::CursorImage),
     /// Sanitized trace of a decoded server message (kind + byte count, no payload).
     Message {
         kind: &'static str,
         bytes: usize,
     },
+}
+
+/// What handling one rectangle did.
+enum RectOutcome {
+    /// Pixel data was written to the framebuffer.
+    Pixels,
+    /// Metadata / control (cursor, layout, clipboard, rekey, ...).
+    Metadata,
+    /// A LastRect pseudo-encoding ended the update.
+    LastRect,
 }
 
 /// A connected RFB session.
@@ -141,6 +167,27 @@ pub struct Session {
     zlib: ZlibStream,
     pixel_format: PixelFormat,
     events: Vec<SessionEvent>,
+    /// Apple High Performance record layer, installed once the `0x44f` rekey
+    /// has been processed. Shared by the async reader and writer adapters.
+    record_layer: Option<Arc<Mutex<RecordLayer>>>,
+    /// The wrap key from Apple authentication, used to unwrap the first rekey.
+    wrap_key: Option<[u8; BLOCK]>,
+    /// Apple still-image codec streams (`0x3e8`/`0x3e9`/`0x3ea`).
+    apple_codecs: AppleCodecStreams,
+    /// `0x450` cursor cache: cache_id → decoded bitmap.
+    apple_cursors: BTreeMap<u32, AppleCursorBitmap>,
+    /// Last selected cursor.
+    pub cursor: Option<encodings::CursorImage>,
+    /// `0x455` keyboard input source (parse-and-cache).
+    pub keyboard_input_source: Option<KeyboardInputSource>,
+    /// `0x451` display layout (last received).
+    pub display_layout: Option<DisplayLayout>,
+    /// `0x456` device info (parse-and-cache).
+    pub device_info: Option<DeviceInfo>,
+    /// `0x3f2` media stream announcement (last received).
+    pub media_announce: Option<MediaStreamAnnounce>,
+    /// True once the Apple High Performance record layer is active.
+    high_performance: bool,
 }
 
 impl Session {
@@ -165,6 +212,16 @@ impl Session {
             zlib: ZlibStream::new(),
             pixel_format: PixelFormat::BGRA8888,
             events,
+            record_layer: None,
+            wrap_key: None,
+            apple_codecs: AppleCodecStreams::new(),
+            apple_cursors: BTreeMap::new(),
+            cursor: None,
+            keyboard_input_source: None,
+            display_layout: None,
+            device_info: None,
+            media_announce: None,
+            high_performance: false,
         };
 
         let handshake_timeout = Duration::from_secs(20);
@@ -190,6 +247,11 @@ impl Session {
 
     pub fn state(&self) -> SessionState {
         self.state
+    }
+
+    /// True once the Apple High Performance record layer is active.
+    pub fn is_high_performance(&self) -> bool {
+        self.high_performance
     }
 
     // ── Low-level buffered I/O ────────────────────────────────────────────
@@ -303,8 +365,17 @@ impl Session {
             }
         }
 
-        // 5. ClientInit (shared = true) → ServerInit
-        self.write_all(&handshake::encode_client_init(true)).await?;
+        // 5. ClientInit → ServerInit.
+        // On Apple's 003.889 the byte is 0xC1: 0x80 asks for the extended
+        // ServerInit (22-byte prefix + command bitmap), 0x40 asks for a
+        // session-select exchange when another user is at the console, 0x01
+        // is the RFB shared flag.
+        let client_init = if matches!(version, ProtocolVersion::Apple3_889) {
+            0xC1u8
+        } else {
+            u8::from(true)
+        };
+        self.write_all(&[client_init]).await?;
         let width = self.read_u16().await?;
         let height = self.read_u16().await?;
         let pf_raw = self.read_exact(16).await?;
@@ -312,26 +383,68 @@ impl Session {
         let pixel_format =
             PixelFormat::parse(&mut r).map_err(|e| SessionError::Protocol(e.to_string()))?;
         let name_len = self.read_u32().await? as usize;
-        let name = String::from_utf8_lossy(&self.read_exact(name_len).await?).to_string();
-        let server = ServerInit {
-            width,
-            height,
-            pixel_format,
-            name,
-        };
+        let raw_name = self.read_exact(name_len).await?;
+        let server = ServerInit::from_raw_name(width, height, pixel_format, &raw_name);
 
         self.framebuffer = Framebuffer::new(width as usize, height as usize);
         self.pixel_format = PixelFormat::BGRA8888;
 
-        // 6. Negotiate: request BGRA8888 and our encodings.
-        self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
+        let apple_hp = options.high_performance
+            && matches!(version, ProtocolVersion::Apple3_889)
+            && self.wrap_supports_record_layer();
+
+        if apple_hp {
+            // 6. Apple High Performance cleartext prelude, written back to back:
+            //    ViewerInfo → SetMode(1) → AutoPasteboard(start) → SetEncryption(1)
+            //    → SetEncryption(2).
+            // The server answers SetEncryption(1) with the 0x44f rekey as soon as it
+            // receives it; everything after the rekey is record-layer encrypted.
+            // SetEncryption(2) tells the server to decrypt every client message it
+            // receives after the rekey.
+            self.write_all(&apple::viewer_info(0, 26, 6, 2)).await?;
+            self.write_all(&apple::set_mode(1)).await?;
+            self.write_all(&apple::auto_pasteboard(1)).await?;
+            self.write_all(&apple::set_encryption_start()).await?;
+            self.write_all(&apple::enable_inbound_decryption()).await?;
+
+            // Wait for the rekey (a FramebufferUpdate with a single 0x44f rect),
+            // unwrap it under the authentication-derived wrap key, and switch both
+            // directions to the record layer.
+            self.await_rekey().await?;
+            self.high_performance = true;
+
+            // Encrypted preface: SetDisplayConfiguration → SetEncodings →
+            // SetPixelFormat → arm the sender (0x09) + non-incremental FBUR.
+            let display = DisplayDescriptor::static_display(width as u32, height as u32, 60.0);
+            self.write_all(&apple::set_display_configuration(&[display]))
+                .await?;
+            self.write_all(&messages::set_encodings(&options.encodings))
+                .await?;
+            self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
+                .await?;
+            self.write_all(&apple::auto_framebuffer_update(
+                apple::PUSH_INTERVAL_MEDIA_US,
+                0,
+                0,
+                width,
+                height,
+            ))
             .await?;
-        self.write_all(&messages::set_encodings(&options.encodings))
+            self.write_all(&messages::framebuffer_update_request(
+                false, 0, 0, width, height,
+            ))
             .await?;
-        self.write_all(&messages::framebuffer_update_request(
-            false, 0, 0, width, height,
-        ))
-        .await?;
+        } else {
+            // 6. Negotiate: request BGRA8888 and our encodings.
+            self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
+                .await?;
+            self.write_all(&messages::set_encodings(&options.encodings))
+                .await?;
+            self.write_all(&messages::framebuffer_update_request(
+                false, 0, 0, width, height,
+            ))
+            .await?;
+        }
 
         let info = SessionInfo {
             protocol: version,
@@ -343,6 +456,88 @@ impl Session {
         self.info = Some(info.clone());
         self.events.push(SessionEvent::Info(info));
         Ok(())
+    }
+
+    /// True when authentication produced a wrap key the record layer can use.
+    fn wrap_supports_record_layer(&self) -> bool {
+        self.wrap_key.is_some()
+    }
+
+    /// Read cleartext server messages until the `0x44f` rekey arrives, then
+    /// unwrap it and install the record layer on both directions.
+    async fn await_rekey(&mut self) -> Result<(), SessionError> {
+        let wrap_key = self.wrap_key.ok_or_else(|| {
+            SessionError::Protocol("no wrap key from authentication for the record layer".into())
+        })?;
+        loop {
+            let msg_type = self.read_u8().await?;
+            match msg_type {
+                messages::s2c::FRAMEBUFFER_UPDATE => {
+                    let _pad = self.read_u8().await?;
+                    let count = self.read_u16().await?;
+                    if count == 0 {
+                        continue;
+                    }
+                    let header = self.read_exact(12).await?;
+                    let mut r = Reader::new(&header);
+                    let rect = RectHeader::parse(&mut r)?;
+                    if rect.encoding != encoding::APPLE_ENCRYPTION_INFO {
+                        return Err(SessionError::Protocol(format!(
+                            "expected the 0x44f rekey before the record layer, got encoding {:#x}",
+                            rect.encoding
+                        )));
+                    }
+                    let body = self.read_exact(apple_encodings::REKEY_BODY_LEN).await?;
+                    let mut layer = RecordLayer::new(wrap_key);
+                    let rekey: Rekey = layer
+                        .apply_rekey(&body)
+                        .map_err(|e| SessionError::Protocol(e.to_string()))?;
+                    log::info!(
+                        "Apple record layer active (rekey generation {})",
+                        rekey.generation
+                    );
+                    self.install_record_layer(layer);
+                    return Ok(());
+                }
+                messages::s2c::BELL => continue,
+                messages::s2c::MISC_STATUS => {
+                    // A MiscStatus can arrive in the cleartext window; skip it.
+                    let _pad = self.read_u8().await?;
+                    let len = self.read_u16().await? as usize;
+                    self.read_exact(len).await?;
+                    continue;
+                }
+                other => {
+                    return Err(SessionError::Protocol(format!(
+                        "server sent message {other:#04x} before the record layer was active"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Wrap the current transport halves in the record layer adapters.
+    ///
+    /// Any bytes already buffered from the socket (the start of the first
+    /// record, read in the same segment as the rekey) are fed to the record
+    /// reader before the socket itself.
+    fn install_record_layer(&mut self, layer: RecordLayer) {
+        let layer = Arc::new(Mutex::new(layer));
+        let leftover = std::mem::take(&mut self.buf);
+        let inner_reader = std::mem::replace(
+            &mut self.conn.reader,
+            Box::new(tokio::io::empty()) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        );
+        let inner_writer = std::mem::replace(
+            &mut self.conn.writer,
+            Box::new(tokio::io::sink()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        );
+        let reader = PrefixReader::new(leftover, inner_reader);
+        let record_reader = RecordReader::new(reader, Arc::clone(&layer));
+        let writer = RecordWriter::new(inner_writer, Arc::clone(&layer));
+        self.conn.reader = Box::new(record_reader);
+        self.conn.writer = Box::new(writer);
+        self.record_layer = Some(layer);
     }
 }
 
@@ -376,6 +571,8 @@ impl Session {
                     auth::apple_dh::CredentialCipher::Ecb,
                 )?;
                 self.write_all(&response.encode()).await?;
+                // The initial wrap key for the record layer is MD5(shared).
+                self.wrap_key = Some(response.key);
                 Ok(AuthMethod::AppleDh)
             }
             SecurityType::AppleDirectSrp => {
@@ -442,7 +639,7 @@ impl Session {
                 ));
             }
         }
-        let _wrap_key = apple_srp::wrap_key(client.session_key());
+        self.wrap_key = Some(apple_srp::wrap_key(client.session_key()));
         Ok(AuthMethod::AppleRsaSrp)
     }
 
@@ -482,7 +679,8 @@ impl Session {
         let inner = self.read_exact(payload_len).await?;
         let mut r = Reader::new(&inner);
         let server_proof = auth::srp::SrpServerProof::parse(&mut r)?;
-        let _wrap_key = client.verify(&server_proof)?;
+        let wrap_key = client.verify(&server_proof)?;
+        self.wrap_key = Some(wrap_key);
         Ok(AuthMethod::AppleDirectSrp)
     }
 
@@ -503,16 +701,31 @@ impl Session {
             messages::s2c::FRAMEBUFFER_UPDATE => {
                 let _pad = self.read_u8().await?;
                 let count = self.read_u16().await?;
-                let before = self.framebuffer.width() * self.framebuffer.height();
-                for _ in 0..count {
-                    self.handle_rect().await?;
+                // 0xffff means "until LastRect" — macOS uses it for the
+                // metadata burst in High Performance mode.
+                let max_rects = if count == 0xffff {
+                    usize::MAX
+                } else {
+                    count as usize
+                };
+                let mut rects = 0usize;
+                let mut saw_frame = false;
+                for _ in 0..max_rects {
+                    let outcome = self.handle_rect().await?;
+                    rects += 1;
+                    match outcome {
+                        RectOutcome::LastRect => break,
+                        RectOutcome::Pixels => saw_frame = true,
+                        RectOutcome::Metadata => {}
+                    }
                 }
-                let _ = before;
                 self.events.push(SessionEvent::Message {
                     kind: "framebuffer-update",
-                    bytes: count as usize,
+                    bytes: rects,
                 });
-                self.events.push(SessionEvent::Frame);
+                if saw_frame {
+                    self.events.push(SessionEvent::Frame);
+                }
             }
             messages::s2c::SET_COLOUR_MAP_ENTRIES => {
                 let _pad = self.read_u8().await?;
@@ -527,7 +740,55 @@ impl Session {
                 let text = String::from_utf8_lossy(&self.read_exact(len).await?).to_string();
                 self.events.push(SessionEvent::Clipboard(text));
             }
+            messages::s2c::MISC_STATUS => {
+                // 0x14: u8 pad || u16 body_len || body
+                let _pad = self.read_u8().await?;
+                let body_len = self.read_u16().await? as usize;
+                let body = self.read_exact(body_len).await?;
+                let mut full = Vec::with_capacity(2 + body.len());
+                full.extend_from_slice(&(body_len as u16).to_be_bytes());
+                full.extend_from_slice(&body);
+                let status = MiscStatus::parse(&full)?;
+                match status.cmd {
+                    MiscStatus::CMD_CLIPBOARD_CHANGED => {
+                        // Ask for the pasteboard contents (0x0b).
+                        self.write_all(&apple::clipboard_fetch(1)).await?;
+                    }
+                    MiscStatus::CMD_HEARTBEAT | MiscStatus::CMD_USER_SESSION_CHANGED => {}
+                    other => {
+                        log::debug!("MiscStatus cmd {other}");
+                    }
+                }
+                self.events.push(SessionEvent::Message {
+                    kind: "misc-status",
+                    bytes: body_len,
+                });
+            }
+            messages::s2c::CLIPBOARD_SEND => {
+                // 0x1f: 16-byte header (type byte already consumed) + zlib payload
+                let rest = self.read_exact(ClipboardSend::HEADER_LEN - 1).await?;
+                let mut header = Vec::with_capacity(ClipboardSend::HEADER_LEN);
+                header.push(msg_type);
+                header.extend_from_slice(&rest);
+                let cs = ClipboardSend::parse(&header)?;
+                let compressed = self.read_exact(cs.compressed_size as usize).await?;
+                let archive = if cs.uncompressed_size == 0 {
+                    Vec::new()
+                } else {
+                    apple_encodings::zlib_decompress(&compressed, cs.uncompressed_size as usize)?
+                };
+                let items = apple_encodings::parse_pasteboard_archive(&archive)?;
+                if let Some(text) = apple_encodings::pasteboard_text(&items) {
+                    self.events.push(SessionEvent::Clipboard(text));
+                }
+                self.events.push(SessionEvent::Message {
+                    kind: "clipboard-send",
+                    bytes: cs.compressed_size as usize,
+                });
+            }
             other => {
+                // Unknown server message: log and keep going is unsafe without
+                // a length; close with a clear error.
                 return Err(SessionError::Protocol(format!(
                     "unsupported server message {other:#04x}"
                 )));
@@ -536,7 +797,7 @@ impl Session {
         Ok(true)
     }
 
-    async fn handle_rect(&mut self) -> Result<(), SessionError> {
+    async fn handle_rect(&mut self) -> Result<RectOutcome, SessionError> {
         let raw = self.read_exact(12).await?;
         let mut r = Reader::new(&raw);
         let h = RectHeader::parse(&mut r)?;
@@ -551,11 +812,13 @@ impl Session {
                 let bpp = self.pixel_format.bytes_per_pixel();
                 let data = self.read_exact(rect.width * rect.height * bpp).await?;
                 encodings::decode_raw(&mut self.framebuffer, &self.pixel_format, rect, &data)?;
+                Ok(RectOutcome::Pixels)
             }
             encoding::COPY_RECT => {
                 let data = self.read_exact(4).await?;
                 let mut r = Reader::new(&data);
                 encodings::decode_copy_rect(&mut self.framebuffer, rect, &mut r)?;
+                Ok(RectOutcome::Pixels)
             }
             encoding::HEXTILE => {
                 let bpp = self.pixel_format.bytes_per_pixel();
@@ -563,6 +826,7 @@ impl Session {
                 let data = self.read_exact(max).await?;
                 let mut r = Reader::new(&data);
                 encodings::decode_hextile(&mut self.framebuffer, &self.pixel_format, rect, &mut r)?;
+                Ok(RectOutcome::Pixels)
             }
             encoding::ZRLE => {
                 let len = self.read_u32().await? as usize;
@@ -574,6 +838,7 @@ impl Session {
                     &mut self.zlib,
                     &data,
                 )?;
+                Ok(RectOutcome::Pixels)
             }
             encoding::ZLIB => {
                 let len = self.read_u32().await? as usize;
@@ -585,6 +850,7 @@ impl Session {
                     &mut self.zlib,
                     &data,
                 )?;
+                Ok(RectOutcome::Pixels)
             }
             encoding::DESKTOP_SIZE => {
                 self.framebuffer.resize(rect.width, rect.height);
@@ -593,21 +859,197 @@ impl Session {
                     false, 0, 0, h.width, h.height,
                 ))
                 .await?;
+                Ok(RectOutcome::Metadata)
             }
             encoding::CURSOR | encoding::X_CURSOR => {
                 let bpp = self.pixel_format.bytes_per_pixel();
                 let pixels = rect.width * rect.height * bpp;
                 let mask = rect.width.div_ceil(8) * rect.height;
-                self.read_exact(pixels + mask).await?;
+                let payload = self.read_exact(pixels + mask).await?;
+                if h.encoding == encoding::CURSOR {
+                    let mut r = Reader::new(&payload);
+                    let mut cursor = encodings::decode_rich_cursor(
+                        &self.pixel_format,
+                        rect.width,
+                        rect.height,
+                        &mut r,
+                    )?;
+                    cursor.hotspot_x = rect.x;
+                    cursor.hotspot_y = rect.y;
+                    self.cursor = Some(cursor.clone());
+                    self.events.push(SessionEvent::Cursor(cursor));
+                }
+                Ok(RectOutcome::Metadata)
             }
-            encoding::LAST_RECT => {}
-            other => {
-                return Err(SessionError::Protocol(format!(
-                    "unsupported encoding {other:#x} in rect {}x{}",
-                    h.width, h.height
-                )));
+            encoding::LAST_RECT => Ok(RectOutcome::LastRect),
+
+            // ── Apple High Performance encodings ──────────────────────────
+            encoding::APPLE_ZLIB_4BIT => {
+                let len = self.read_u32().await? as usize;
+                let data = self.read_exact(len).await?;
+                let stream = self.apple_codecs.low.get_or_insert_with(ZlibStream::new);
+                apple_encodings::decode_apple_1bit(&mut self.framebuffer, rect, stream, &data)?;
+                Ok(RectOutcome::Pixels)
             }
+            encoding::APPLE_ZLIB_8BIT => {
+                let len = self.read_u32().await? as usize;
+                let data = self.read_exact(len).await?;
+                let stream = self.apple_codecs.medium.get_or_insert_with(ZlibStream::new);
+                apple_encodings::decode_apple_4bit(&mut self.framebuffer, rect, stream, &data)?;
+                Ok(RectOutcome::Pixels)
+            }
+            encoding::APPLE_ZLIB_16BIT => {
+                let len = self.read_u32().await? as usize;
+                let data = self.read_exact(len).await?;
+                let stream = self.apple_codecs.high.get_or_insert_with(ZlibStream::new);
+                apple_encodings::decode_apple_16bit(&mut self.framebuffer, rect, stream, &data)?;
+                Ok(RectOutcome::Pixels)
+            }
+            encoding::APPLE_ENCRYPTION_INFO => {
+                // A rekey mid-session: unwrap under the current wrap key and rotate.
+                let body = self.read_exact(apple_encodings::REKEY_BODY_LEN).await?;
+                let layer = self.record_layer.as_ref().ok_or_else(|| {
+                    SessionError::Protocol("rekey received before the record layer".into())
+                })?;
+                let mut guard = layer
+                    .lock()
+                    .map_err(|_| SessionError::Protocol("record layer lock poisoned".into()))?;
+                let rekey = guard
+                    .apply_rekey(&body)
+                    .map_err(|e| SessionError::Protocol(e.to_string()))?;
+                log::info!(
+                    "Apple record layer rekeyed (generation {})",
+                    rekey.generation
+                );
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_CURSOR => {
+                // u32 cache_id || u32 compressed_len || zlib_payload
+                let head = self.read_exact(8).await?;
+                let cache_id = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+                let compressed_len =
+                    u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+                let payload = if compressed_len > 0 {
+                    self.read_exact(compressed_len).await?
+                } else {
+                    Vec::new()
+                };
+                let cursor = AppleCursor {
+                    cache_id,
+                    compressed_len: compressed_len as u32,
+                    payload,
+                };
+                self.handle_apple_cursor(rect, cursor)?;
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_DISPLAY_LAYOUT => {
+                let len = self.read_u16().await? as usize;
+                let body = self.read_exact(len).await?;
+                // The u16 prefix counts the bytes after itself; the parser
+                // takes the full rectangle body including the prefix.
+                let layout = DisplayLayout::parse(&with_u16_prefix(len as u16, &body))?;
+                log::info!(
+                    "Apple display layout: {}x{} points, {}x{} px, {} display(s)",
+                    layout.scaled_width,
+                    layout.scaled_height,
+                    layout.backing_width,
+                    layout.backing_height,
+                    layout.displays.len()
+                );
+                let (w, h) = layout.backing_geometry();
+                if w > 0
+                    && h > 0
+                    && (w as usize != self.framebuffer.width()
+                        || h as usize != self.framebuffer.height())
+                {
+                    self.framebuffer.resize(w as usize, h as usize);
+                    self.events.push(SessionEvent::Resize(w, h));
+                }
+                self.display_layout = Some(layout);
+                // Re-arm the server's framebuffer sender so cursor updates
+                // (0x450) keep flowing across display/session transitions.
+                self.write_all(&apple::auto_framebuffer_update(
+                    apple::PUSH_INTERVAL_MEDIA_US,
+                    0,
+                    0,
+                    w,
+                    h,
+                ))
+                .await?;
+                self.write_all(&messages::framebuffer_update_request(false, 0, 0, w, h))
+                    .await?;
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_VENDOR_KEYSYMS => {
+                let len = self.read_u16().await? as usize;
+                let body = self.read_exact(len).await?;
+                let _vk = VendorKeysyms::parse(&with_u16_prefix(len as u16, &body))?;
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_KEYBOARD_SOURCE => {
+                let len = self.read_u16().await? as usize;
+                let body = self.read_exact(len).await?;
+                let source = KeyboardInputSource::parse(&with_u16_prefix(len as u16, &body))?;
+                self.keyboard_input_source = Some(source);
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_DEVICE_INFO => {
+                let len = self.read_u16().await? as usize;
+                let body = self.read_exact(len).await?;
+                let info = DeviceInfo::parse(&with_u16_prefix(len as u16, &body))?;
+                self.device_info = Some(info);
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_MEDIA_ANNOUNCE => {
+                let len = self.read_u16().await? as usize;
+                let body = self.read_exact(len).await?;
+                let announce = MediaStreamAnnounce::parse(&with_u16_prefix(len as u16, &body))?;
+                self.media_announce = Some(announce);
+                Ok(RectOutcome::Metadata)
+            }
+            encoding::APPLE_CURSOR_POS => Ok(RectOutcome::Metadata),
+            encoding::APPLE_DISPLAY_INFO => {
+                // 0x44d: 10-byte header + 0x1c per display.
+                let head = self.read_exact(10).await?;
+                let count = u16::from_be_bytes([head[8], head[9]]) as usize;
+                self.read_exact(count * 0x1c).await?;
+                Ok(RectOutcome::Metadata)
+            }
+            other => Err(SessionError::Protocol(format!(
+                "unsupported encoding {other:#x} in rect {}x{}",
+                h.width, h.height
+            ))),
         }
+    }
+
+    /// Apply a `0x450` Apple cursor STORE or SELECT.
+    fn handle_apple_cursor(&mut self, rect: Rect, cursor: AppleCursor) -> Result<(), SessionError> {
+        if cursor.is_select() {
+            if let Some(bitmap) = self.apple_cursors.get(&cursor.cache_id) {
+                let image = encodings::CursorImage {
+                    width: bitmap.width,
+                    height: bitmap.height,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                    bgra: bitmap.bgra.clone(),
+                };
+                self.cursor = Some(image.clone());
+                self.events.push(SessionEvent::Cursor(image));
+            }
+            return Ok(());
+        }
+        let bitmap =
+            apple_encodings::decode_apple_cursor(rect.width, rect.height, &cursor.payload)?;
+        self.apple_cursors.insert(cursor.cache_id, bitmap.clone());
+        let image = encodings::CursorImage {
+            width: bitmap.width,
+            height: bitmap.height,
+            hotspot_x: rect.x,
+            hotspot_y: rect.y,
+            bgra: bitmap.bgra,
+        };
+        self.cursor = Some(image.clone());
+        self.events.push(SessionEvent::Cursor(image));
         Ok(())
     }
 
@@ -638,6 +1080,16 @@ impl Session {
         let _ = self.conn.writer.shutdown().await;
         Ok(())
     }
+}
+
+/// Prepend a big-endian `u16` length to a body (Apple metadata encodings carry
+/// a `u16` prefix that counts the bytes after itself; the parsers take the full
+/// rectangle body including the prefix).
+fn with_u16_prefix(len: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
 /// Cleartext identity envelope for direct SRP (type 36):

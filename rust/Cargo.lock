@@ -530,6 +530,8 @@ dependencies = [
  "drp-tailscale-testkit",
  "flate2",
  "log",
+ "md-5",
+ "num-bigint",
  "tempfile",
  "thiserror",
  "tokio",

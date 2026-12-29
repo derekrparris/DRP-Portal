@@ -55,10 +55,14 @@ pub mod encoding {
     pub const APPLE_ZLIB_16BIT: i32 = 0x3ea;
     pub const APPLE_MVS: i32 = 0x3f3;
     pub const APPLE_MEDIA_ANNOUNCE: i32 = 0x3f2;
+    pub const APPLE_CURSOR_POS: i32 = 0x44c;
+    pub const APPLE_DISPLAY_INFO: i32 = 0x44d;
     pub const APPLE_ENCRYPTION_INFO: i32 = 0x44f;
     pub const APPLE_CURSOR: i32 = 0x450;
     pub const APPLE_DISPLAY_LAYOUT: i32 = 0x451;
+    pub const APPLE_VENDOR_KEYSYMS: i32 = 0x453;
     pub const APPLE_KEYBOARD_SOURCE: i32 = 0x455;
+    pub const APPLE_DEVICE_INFO: i32 = 0x456;
 }
 
 /// Pointer button masks.

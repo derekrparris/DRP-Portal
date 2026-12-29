@@ -28,6 +28,9 @@ struct MetalCanvasView: UIViewRepresentable {
         model.onTiles = { [weak coordinator = context.coordinator] in
             coordinator?.consumeTiles(from: model)
         }
+        model.onCursor = { [weak coordinator = context.coordinator] in
+            coordinator?.consumeCursor(from: model)
+        }
         return view
     }
 
@@ -41,12 +44,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private var pipeline: MTLRenderPipelineState?
+    private var cursorPipeline: MTLRenderPipelineState?
     private var texture: MTLTexture?
     private var textureWidth = 0
     private var textureHeight = 0
     private var pending: [TileUpdateFfi] = []
     private let lock = NSLock()
     weak var model: PortalSessionModel?
+
+    // Remote cursor shape, drawn at the last pointer position.
+    private var cursorTexture: MTLTexture?
+    private var cursorWidth = 0
+    private var cursorHeight = 0
+    private var cursorHotspot = CGPoint.zero
+    private var pendingCursor: CursorUpdateFfi?
 
     override init() {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -72,6 +83,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
+    /// Called on the main actor when the Rust core delivers a cursor shape.
+    func consumeCursor(from model: PortalSessionModel) {
+        guard let cursor = model.cursor else { return }
+        lock.lock()
+        pendingCursor = cursor
+        lock.unlock()
+    }
+
     private func buildPipeline() {
         let source = """
         #include <metal_stdlib>
@@ -86,6 +105,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             constexpr sampler s(mag_filter::linear, min_filter::linear);
             return tex.sample(s, in.uv);
         }
+        struct CursorOut { float4 pos [[position]]; float2 uv; };
+        vertex CursorOut vcursor(uint vid [[vertex_id]],
+                                  constant float4 &rect [[buffer(0)]]) {
+            // rect = (x0, y0, x1, y1) in clip space
+            float2 p[4] = { float2(rect.x, rect.w), float2(rect.z, rect.w),
+                             float2(rect.x, rect.y), float2(rect.z, rect.y) };
+            float2 t[4] = { float2(0,1), float2(1,1), float2(0,0), float2(1,0) };
+            CursorOut o; o.pos = float4(p[vid], 0, 1); o.uv = t[vid]; return o;
+        }
+        fragment float4 fcursor(CursorOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+            constexpr sampler s(mag_filter::nearest, min_filter::nearest);
+            float4 c = tex.sample(s, in.uv);
+            // BGRA texture: alpha is in .a (Apple cursors carry a separate alpha plane)
+            return float4(c.b, c.g, c.r, c.a);
+        }
         """
         guard let library = try? device.makeLibrary(source: source, options: nil),
               let vertex = library.makeFunction(name: "vmain"),
@@ -96,6 +130,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         descriptor.fragmentFunction = fragment
         descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+
+        if let cv = library.makeFunction(name: "vcursor"),
+           let cf = library.makeFunction(name: "fcursor") {
+            let cd = MTLRenderPipelineDescriptor()
+            cd.vertexFunction = cv
+            cd.fragmentFunction = cf
+            cd.colorAttachments[0].pixelFormat = .bgra8Unorm
+            cd.colorAttachments[0].isBlendingEnabled = true
+            cd.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            cd.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            cd.colorAttachments[0].sourceAlphaBlendFactor = .one
+            cd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            cursorPipeline = try? device.makeRenderPipelineState(descriptor: cd)
+        }
     }
 
     private func ensureTexture(width: Int, height: Int) {
@@ -144,6 +192,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
+        // Upload a pending cursor shape.
+        lock.lock()
+        let pending = pendingCursor
+        pendingCursor = nil
+        lock.unlock()
+        if let pending {
+            uploadCursor(pending)
+        }
+
         guard let drawable = view.currentDrawable,
               let descriptor = view.currentRenderPassDescriptor,
               let pipeline,
@@ -155,8 +212,53 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+        // Draw the remote cursor shape at the last pointer position.
+        if let cursorPipeline, let cursorTexture, width > 0, height > 0,
+           cursorWidth > 0, cursorHeight > 0 {
+            let x0 = (CGFloat(model.pointerX) - cursorHotspot.x) / CGFloat(width)
+            let y0 = (CGFloat(model.pointerY) - cursorHotspot.y) / CGFloat(height)
+            let x1 = x0 + CGFloat(cursorWidth) / CGFloat(width)
+            let y1 = y0 + CGFloat(cursorHeight) / CGFloat(height)
+            // Clip space: x in [-1,1], y in [1,-1] (top-left origin)
+            var rect = SIMD4<Float>(
+                Float(x0 * 2 - 1), Float(1 - y1 * 2),
+                Float(x1 * 2 - 1), Float(1 - y0 * 2)
+            )
+            encoder.setRenderPipelineState(cursorPipeline)
+            encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            encoder.setFragmentTexture(cursorTexture, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
         encoder.endEncoding()
         command.present(drawable)
         command.commit()
+    }
+
+    /// Create/upload the cursor texture from a `CursorUpdateFfi` (BGRA + alpha).
+    private func uploadCursor(_ cursor: CursorUpdateFfi) {
+        let w = Int(cursor.width)
+        let h = Int(cursor.height)
+        guard w > 0, h > 0, cursor.bgra.count >= w * h * 4 else { return }
+        if cursorTexture == nil || cursorWidth != w || cursorHeight != h {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+            )
+            descriptor.usage = [.shaderRead]
+            cursorTexture = device.makeTexture(descriptor: descriptor)
+            cursorWidth = w
+            cursorHeight = h
+        }
+        guard let cursorTexture else { return }
+        let region = MTLRegionMake2D(0, 0, w, h)
+        cursor.bgra.withUnsafeBytes { raw in
+            cursorTexture.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: w * 4
+            )
+        }
+        cursorHotspot = CGPoint(x: Int(cursor.hotspotX), y: Int(cursor.hotspotY))
     }
 }

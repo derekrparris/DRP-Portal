@@ -21,6 +21,12 @@ final class PortalSessionModel {
     private(set) var desktopHeight: Int = 0
     private(set) var authMethod: String = ""
     private(set) var lastError: String?
+    /// Latest remote cursor shape (hotspot + BGRA pixmap), or nil for the system cursor.
+    @ObservationIgnored nonisolated(unsafe) var cursor: CursorUpdateFfi?
+    @ObservationIgnored nonisolated(unsafe) var onCursor: (() -> Void)?
+    /// Last pointer position in framebuffer coordinates (drawn cursor follows it).
+    @ObservationIgnored nonisolated(unsafe) var pointerX: Int = 0
+    @ObservationIgnored nonisolated(unsafe) var pointerY: Int = 0
 
     /// Dirty tiles waiting for the renderer to upload. The renderer drains this
     /// from the main thread; the storage is nonisolated so the Metal delegate
@@ -78,6 +84,8 @@ final class PortalSessionModel {
     }
 
     func sendPointer(buttons: UInt8, x: UInt16, y: UInt16) {
+        pointerX = Int(x)
+        pointerY = Int(y)
         session?.pointerEvent(buttons: buttons, x: x, y: y)
     }
 
@@ -115,6 +123,9 @@ final class PortalSessionModel {
         case .resize(let width, let height):
             desktopWidth = Int(width)
             desktopHeight = Int(height)
+        case .cursor(let cursor):
+            self.cursor = cursor
+            onCursor?()
         case .bell, .clipboard:
             break
         case .error(let message):

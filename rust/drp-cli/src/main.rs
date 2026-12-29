@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::Framebuffer;
+use drp_protocol::messages::encoding;
 use drp_session::session::{ConnectOptions, Session, SessionEvent};
 use drp_session::transport::{self, TransportKind};
 use drp_tailscale::{BackendState, Node, NodeConfig};
@@ -31,6 +32,7 @@ struct Args {
     frames: usize,
     out: Option<String>,
     auth: AuthPreference,
+    high_performance: bool,
     tailscale: bool,
     ts_state: String,
     ts_hostname: String,
@@ -42,9 +44,10 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "usage: drp <probe|capture|bench|record> <host> [--port N] [--user U] [--password P]\n\
-         \x20            [--frames N] [--out FILE] [--auth auto|account|vnc] [--tailscale]\n\
-         \x20            [--ts-state DIR] [--ts-hostname NAME] [--ts-authkey KEY]\n\
-         \x20            [--ts-control-url URL] [--ts-login-timeout SECS]"
+         \x20            [--frames N] [--out FILE] [--auth auto|account|vnc]\n\
+         \x20            [--high-performance] [--tailscale] [--ts-state DIR]\n\
+         \x20            [--ts-hostname NAME] [--ts-authkey KEY] [--ts-control-url URL]\n\
+         \x20            [--ts-login-timeout SECS]"
     );
     std::process::exit(2)
 }
@@ -62,6 +65,7 @@ fn parse_args() -> Args {
         frames: 1,
         out: None,
         auth: AuthPreference::Auto,
+        high_performance: false,
         tailscale: false,
         ts_state: "tailscale-state".into(),
         ts_hostname: "drp-portal-cli".into(),
@@ -77,6 +81,7 @@ fn parse_args() -> Args {
             "--password" => args.password = value(),
             "--frames" => args.frames = value().parse().unwrap_or_else(|_| usage()),
             "--out" => args.out = Some(value()),
+            "--high-performance" => args.high_performance = true,
             "--tailscale" => args.tailscale = true,
             "--ts-state" => args.ts_state = value(),
             "--ts-hostname" => args.ts_hostname = value(),
@@ -103,7 +108,7 @@ fn parse_args() -> Args {
 }
 
 fn options_from(args: &Args) -> ConnectOptions {
-    ConnectOptions {
+    let mut options = ConnectOptions {
         host: args.host.clone(),
         port: args.port,
         credentials: Credentials {
@@ -117,7 +122,28 @@ fn options_from(args: &Args) -> ConnectOptions {
             TransportKind::Tcp
         },
         ..ConnectOptions::default()
+    };
+    if args.high_performance {
+        options.high_performance = true;
+        options.encodings = vec![
+            encoding::APPLE_ZLIB_16BIT,
+            encoding::APPLE_ZLIB_8BIT,
+            encoding::APPLE_ZLIB_4BIT,
+            encoding::ZRLE,
+            encoding::RAW,
+            encoding::DESKTOP_SIZE,
+            encoding::CURSOR,
+            encoding::APPLE_CURSOR,
+            encoding::APPLE_DISPLAY_LAYOUT,
+            encoding::APPLE_VENDOR_KEYSYMS,
+            encoding::APPLE_KEYBOARD_SOURCE,
+            encoding::APPLE_DEVICE_INFO,
+            encoding::APPLE_CURSOR_POS,
+            encoding::APPLE_DISPLAY_INFO,
+            encoding::APPLE_MEDIA_ANNOUNCE,
+        ];
     }
+    options
 }
 
 /// Start the embedded tsnet node and install it as the session transport.
@@ -271,6 +297,12 @@ async fn main() -> ExitCode {
                     }
                     SessionEvent::Info(_) => {
                         format!("{{\"seq\":{seq},\"kind\":\"info\",\"redacted\":true}}")
+                    }
+                    SessionEvent::Cursor(c) => {
+                        format!(
+                            "{{\"seq\":{seq},\"kind\":\"cursor\",\"w\":{},\"h\":{}}}",
+                            c.width, c.height
+                        )
                     }
                 };
                 let _ = writeln!(file, "{line}");
