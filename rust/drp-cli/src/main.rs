@@ -221,6 +221,11 @@ async fn main() -> ExitCode {
         "desktop:       {}x{} \"{}\"",
         info.server.width, info.server.height, info.server.name
     );
+    println!(
+        "high perf:     {} (apple extended ServerInit: {})",
+        session.is_high_performance(),
+        info.server.is_apple_extended()
+    );
 
     if args.command == "probe" {
         let _ = session.disconnect().await;
