@@ -53,3 +53,27 @@ Recorded from `drp probe` / trace runs against a local Mac with Screen Sharing o
 - Repeated failed auth attempts make `screensharingd` return an empty banner
   for a while (lockout/backoff). The client should surface a "wait and retry"
   hint instead of a generic failure.
+
+## Live success against macOS `screensharingd` (2026-12-29)
+
+First successful live login with real account credentials (`drp probe 127.0.0.1
+--user derekparris --password …`), after two fixes:
+
+- **M1 proof padding**: every group element (N, g, A, B) is left-padded to the
+  modulus length before hashing. Without it the server rejected the proof with
+  SecurityResult 1. Verified against corecrypto ccsrp test vectors.
+- **Section-framed confirmation**: the server's final proof is
+  `u32 step || u16 section_len || u32 inner_len || %o M2 || %o server_iv ||
+  %s options || u32 max_buffer_size`, not a bare 64-byte M2.
+
+Observed output (both plain and `--high-performance`):
+
+```
+protocol:      Apple3_889
+security type: 33 (apple-rsa-srp)
+auth method:   apple-rsa-srp
+desktop:       3840x2160 "Derek's Mac Studio"
+```
+
+Both probes completed authentication and the ServerInit exchange against the live
+Mac Studio.
