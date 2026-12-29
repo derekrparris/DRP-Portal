@@ -5,8 +5,10 @@
 //! async read/write halves so the session can own them independently.
 
 use std::io;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
+use drp_tailscale::Node;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -38,6 +40,38 @@ pub enum TransportError {
     Timeout(Duration),
     #[error("transport not available: {0}")]
     Unavailable(String),
+    #[error("tailnet dial failed: {0}")]
+    Tailscale(String),
+}
+
+/// The process-wide tsnet node used by `TransportKind::Tailscale`.
+///
+/// The node is app-global (ADR-0004): the TailscaleManager in the FFI layer
+/// installs it once and sessions dial through it. Without one,
+/// `TransportKind::Tailscale` fails with `Unavailable`.
+static TAILSCALE_NODE: OnceLock<RwLock<Option<Node>>> = OnceLock::new();
+
+fn tailscale_slot() -> &'static RwLock<Option<Node>> {
+    TAILSCALE_NODE.get_or_init(|| RwLock::new(None))
+}
+
+/// Install (or replace) the process-wide tsnet node.
+pub fn set_tailscale_node(node: Node) {
+    if let Ok(mut slot) = tailscale_slot().write() {
+        *slot = Some(node);
+    }
+}
+
+/// Remove the process-wide tsnet node.
+pub fn clear_tailscale_node() {
+    if let Ok(mut slot) = tailscale_slot().write() {
+        *slot = None;
+    }
+}
+
+/// The currently installed tsnet node, if any.
+pub fn tailscale_node() -> Option<Node> {
+    tailscale_slot().read().ok().and_then(|slot| slot.clone())
 }
 
 /// Connect to `host:port` over the given transport kind.
@@ -49,9 +83,7 @@ pub async fn connect(
 ) -> Result<Connection, TransportError> {
     match kind {
         TransportKind::Tcp => connect_tcp(host, port, timeout).await,
-        TransportKind::Tailscale => Err(TransportError::Unavailable(
-            "embedded tsnet transport lands in Phase 3".into(),
-        )),
+        TransportKind::Tailscale => connect_tailscale(host, port, timeout).await,
     }
 }
 
@@ -75,6 +107,26 @@ async fn connect_tcp(
     // Interactive remote desktop: latency matters more than packet efficiency.
     let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
+    Ok(Connection {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+    })
+}
+
+async fn connect_tailscale(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Connection, TransportError> {
+    let node = tailscale_node().ok_or_else(|| {
+        TransportError::Unavailable("no embedded Tailscale node is running".into())
+    })?;
+    let stream = match tokio::time::timeout(timeout, node.dial_tcp(host, port)).await {
+        Err(_) => return Err(TransportError::Timeout(timeout)),
+        Ok(Err(e)) => return Err(TransportError::Tailscale(e.to_string())),
+        Ok(Ok(s)) => s,
+    };
+    let (reader, writer) = tokio::io::split(stream);
     Ok(Connection {
         reader: Box::new(reader),
         writer: Box::new(writer),

@@ -478,6 +478,7 @@ version = "0.1.0"
 dependencies = [
  "drp-protocol",
  "drp-session",
+ "drp-tailscale",
  "env_logger",
  "log",
  "thiserror",
@@ -490,6 +491,7 @@ version = "0.1.0"
 dependencies = [
  "drp-protocol",
  "drp-session",
+ "drp-tailscale",
  "thiserror",
  "tokio",
  "uniffi",
@@ -524,8 +526,11 @@ name = "drp-session"
 version = "0.1.0"
 dependencies = [
  "drp-protocol",
+ "drp-tailscale",
+ "drp-tailscale-testkit",
  "flate2",
  "log",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
@@ -534,9 +539,19 @@ dependencies = [
 name = "drp-tailscale"
 version = "0.1.0"
 dependencies = [
+ "drp-tailscale-testkit",
+ "libc",
  "log",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
+ "tokio",
 ]
+
+[[package]]
+name = "drp-tailscale-testkit"
+version = "0.1.0"
 
 [[package]]
 name = "ecb"

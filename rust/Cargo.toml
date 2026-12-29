@@ -4,6 +4,7 @@ members = [
     "drp-protocol",
     "drp-session",
     "drp-tailscale",
+    "drp-tailscale-testkit",
     "drp-ffi",
     "drp-cli",
 ]
@@ -36,6 +37,9 @@ rsa = { version = "0.10", features = ["pkcs1v15"] }
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
 uniffi = { version = "0.33", features = ["cli"] }
 

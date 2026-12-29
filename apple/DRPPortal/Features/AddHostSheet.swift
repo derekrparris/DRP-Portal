@@ -14,6 +14,7 @@ struct AddHostSheet: View {
     @State private var password = ""
     @State private var authMode: AuthModeChoice = .auto
     @State private var quality: QualityChoice = .balanced
+    @State private var transport: TransportChoice = .direct
 
     private var canSave: Bool {
         !address.trimmingCharacters(in: .whitespaces).isEmpty && (Int(port) ?? 0) > 0
@@ -39,7 +40,10 @@ struct AddHostSheet: View {
                         ForEach(AuthModeChoice.allCases) { Text($0.label).tag($0) }
                     }
                 }
-                Section("Quality") {
+                Section("Connection") {
+                    Picker("Transport", selection: $transport) {
+                        ForEach(TransportChoice.allCases) { Text($0.label).tag($0) }
+                    }
                     Picker("Quality", selection: $quality) {
                         ForEach(QualityChoice.allCases) { Text($0.label).tag($0) }
                     }
@@ -65,7 +69,8 @@ struct AddHostSheet: View {
             port: Int(port) ?? 5900,
             username: username,
             authMode: authMode,
-            quality: quality
+            quality: quality,
+            transport: transport
         )
         context.insert(host)
         if !password.isEmpty { Keychain.save(password: password, for: host.id) }

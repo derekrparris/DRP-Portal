@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
 drp-session = { path = "../drp-session", version = "0.1.0" }
+drp-tailscale = { path = "../drp-tailscale", version = "0.1.0" }
 thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true

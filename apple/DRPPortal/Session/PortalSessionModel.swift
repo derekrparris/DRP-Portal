@@ -36,13 +36,27 @@ final class PortalSessionModel {
         phase = .connecting
         lastError = nil
 
+        // A Tailscale-transport host needs the embedded node: start it if it
+        // is not running yet (it begins the login flow and exposes AuthURL).
+        if host.transport == .tailscale {
+            let tailscale = TailscaleModel.shared
+            if tailscale.phase == .idle {
+                tailscale.start()
+            }
+            if !tailscale.isRunning {
+                lastError = "Sign in to Tailscale first (Tailscale button on the host list)."
+                phase = .failed(lastError ?? "")
+                return
+            }
+        }
+
         let options = ConnectOptionsFfi(
             host: host.address,
             port: UInt16(host.port),
             username: host.username,
             password: password,
             authMode: Self.authMode(host.authMode),
-            transport: .direct,
+            transport: Self.transport(host.transport),
             quality: Self.quality(host.quality)
         )
         let listener = Listener { [weak self] event in
@@ -114,6 +128,13 @@ final class PortalSessionModel {
         case .auto: .auto
         case .account: .account
         case .vncPassword: .vncPassword
+        }
+    }
+
+    private static func transport(_ choice: TransportChoice) -> TransportConfig {
+        switch choice {
+        case .direct: .direct
+        case .tailscale: .tailscale
         }
     }
 

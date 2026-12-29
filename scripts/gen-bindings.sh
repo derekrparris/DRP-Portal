@@ -12,8 +12,10 @@ cargo build -p drp-ffi --lib
 cargo build -p drp-ffi --bin uniffi-bindgen
 
 mkdir -p "$GEN" "$INC"
+# drp-ffi builds a staticlib + rlib (no cdylib), so generate from the static
+# archive: it always reflects the current build.
 ./target/debug/uniffi-bindgen generate \
-  --library target/debug/libdrp_ffi.dylib \
+  --library target/debug/libdrp_ffi.a \
   --language swift \
   --out-dir "$GEN"
 

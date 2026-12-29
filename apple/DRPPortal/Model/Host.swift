@@ -13,6 +13,8 @@ final class Host {
     var username: String
     var authModeRaw: String
     var qualityRaw: String
+    /// "direct" or "tailscale" — how to reach the host.
+    var transportRaw: String
     var lastConnectedAt: Date?
     var createdAt: Date
 
@@ -22,7 +24,8 @@ final class Host {
         port: Int = 5900,
         username: String = "",
         authMode: AuthModeChoice = .auto,
-        quality: QualityChoice = .balanced
+        quality: QualityChoice = .balanced,
+        transport: TransportChoice = .direct
     ) {
         self.id = UUID()
         self.name = name
@@ -31,7 +34,13 @@ final class Host {
         self.username = username
         self.authModeRaw = authMode.rawValue
         self.qualityRaw = quality.rawValue
+        self.transportRaw = transport.rawValue
         self.createdAt = .now
+    }
+
+    var transport: TransportChoice {
+        get { TransportChoice(rawValue: transportRaw) ?? .direct }
+        set { transportRaw = newValue.rawValue }
     }
 
     var authMode: AuthModeChoice {
@@ -53,6 +62,17 @@ enum AuthModeChoice: String, CaseIterable, Identifiable {
         case .auto: "Automatic"
         case .account: "Mac account"
         case .vncPassword: "VNC password"
+        }
+    }
+}
+
+enum TransportChoice: String, CaseIterable, Identifiable {
+    case direct, tailscale
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .direct: "Direct (LAN / IP)"
+        case .tailscale: "Tailscale"
         }
     }
 }

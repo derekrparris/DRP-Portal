@@ -91,9 +91,12 @@ go.work.sum
 # UniFFI-generated Swift bindings + C headers (regenerate via scripts/gen-bindings.sh)
 apple/Packages/DRPFFI/Sources/DRPFFI/Generated/
 apple/Packages/DRPFFI/Sources/DRPFFIFFI/include/DRPFFIFFI.h
+apple/Packages/DRPFFI/Sources/DRPFFIFFI/include/module.modulemap
 rust/drp-ffi/src/drp_ffi.udl
-# Built xcframeworks (regenerate via scripts/build-*.sh)
+# Built xcframeworks + libtailscale headers (regenerate via scripts/build-*.sh)
 apple/Packages/DRPFFI/Binaries/*.xcframework/
+apple/Packages/DRPTailscale/Binaries/
+apple/Packages/DRPTailscale/Sources/TailscaleFFI/include/
 vendor/build/
 artifacts/
 dist/

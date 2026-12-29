@@ -1,0 +1,12 @@
+[package]
+name = "drp-tailscale-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Test-only helper: runs libtailscale's local test control server + DERP for drp-tailscale integration tests"
+publish = false
+
+[dependencies]

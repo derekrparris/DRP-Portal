@@ -7,7 +7,10 @@ struct HostsView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Host.lastConnectedAt, order: .reverse) private var hosts: [Host]
     @State private var showingAdd = false
+    @State private var showingTailscale = false
     @State private var editingHost: Host?
+    @State private var tailscale = TailscaleModel.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -34,6 +37,13 @@ struct HostsView: View {
             }
             .navigationTitle("DRP Portal")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showingTailscale = true
+                    } label: {
+                        Label("Tailscale", systemImage: "network")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         showingAdd = true
@@ -44,6 +54,14 @@ struct HostsView: View {
             }
             .sheet(isPresented: $showingAdd) {
                 AddHostSheet()
+            }
+            .sheet(isPresented: $showingTailscale) {
+                TailscaleSheet(model: tailscale)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    tailscale.onForeground()
+                }
             }
         }
     }

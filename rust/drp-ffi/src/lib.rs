@@ -13,6 +13,10 @@ use drp_protocol::framebuffer::TileUpdate;
 use drp_session::session::{ConnectOptions, Session, SessionEvent, SessionState};
 use drp_session::transport::TransportKind;
 
+mod tailscale;
+
+pub use tailscale::{TailscaleErrorFfi, TailscaleManager, TailscalePeerFfi, TailscaleStatusFfi};
+
 uniffi::setup_scaffolding!();
 
 /// How to reach the remote host.

@@ -7,6 +7,11 @@
 //!           connect, decode N framebuffer updates, optionally write the last frame as PPM
 //!   bench   <host> ...                                      decode throughput over N frames
 //!   record  <host> ... [--out FILE]                         sanitized JSONL trace of session events
+//!
+//! Transport: `--tailscale` dials through an embedded tsnet node instead of
+//! direct TCP (the node state lives in `--ts-state DIR`, default
+//! `./tailscale-state`). Login is interactive: if the node is not authorised
+//! the CLI prints the login URL and waits (or set `--ts-authkey KEY`).
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -14,7 +19,8 @@ use std::time::Instant;
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::Framebuffer;
 use drp_session::session::{ConnectOptions, Session, SessionEvent};
-use drp_session::transport::TransportKind;
+use drp_session::transport::{self, TransportKind};
+use drp_tailscale::{BackendState, Node, NodeConfig};
 
 struct Args {
     command: String,
@@ -25,12 +31,20 @@ struct Args {
     frames: usize,
     out: Option<String>,
     auth: AuthPreference,
+    tailscale: bool,
+    ts_state: String,
+    ts_hostname: String,
+    ts_authkey: Option<String>,
+    ts_control_url: Option<String>,
+    ts_login_timeout: u64,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: drp <probe|capture|bench> <host> [--port N] [--user U] [--password P]\n\
-         \x20            [--frames N] [--out FILE] [--auth auto|account|vnc]"
+        "usage: drp <probe|capture|bench|record> <host> [--port N] [--user U] [--password P]\n\
+         \x20            [--frames N] [--out FILE] [--auth auto|account|vnc] [--tailscale]\n\
+         \x20            [--ts-state DIR] [--ts-hostname NAME] [--ts-authkey KEY]\n\
+         \x20            [--ts-control-url URL] [--ts-login-timeout SECS]"
     );
     std::process::exit(2)
 }
@@ -48,6 +62,12 @@ fn parse_args() -> Args {
         frames: 1,
         out: None,
         auth: AuthPreference::Auto,
+        tailscale: false,
+        ts_state: "tailscale-state".into(),
+        ts_hostname: "drp-portal-cli".into(),
+        ts_authkey: None,
+        ts_control_url: None,
+        ts_login_timeout: 600,
     };
     while let Some(flag) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage());
@@ -57,6 +77,14 @@ fn parse_args() -> Args {
             "--password" => args.password = value(),
             "--frames" => args.frames = value().parse().unwrap_or_else(|_| usage()),
             "--out" => args.out = Some(value()),
+            "--tailscale" => args.tailscale = true,
+            "--ts-state" => args.ts_state = value(),
+            "--ts-hostname" => args.ts_hostname = value(),
+            "--ts-authkey" => args.ts_authkey = Some(value()),
+            "--ts-control-url" => args.ts_control_url = Some(value()),
+            "--ts-login-timeout" => {
+                args.ts_login_timeout = value().parse().unwrap_or_else(|_| usage())
+            }
             "--auth" => {
                 args.auth = match value().as_str() {
                     "auto" => AuthPreference::Auto,
@@ -83,8 +111,55 @@ fn options_from(args: &Args) -> ConnectOptions {
             password: args.password.clone(),
         },
         auth_preference: args.auth,
-        transport: TransportKind::Tcp,
+        transport: if args.tailscale {
+            TransportKind::Tailscale
+        } else {
+            TransportKind::Tcp
+        },
         ..ConnectOptions::default()
+    }
+}
+
+/// Start the embedded tsnet node and install it as the session transport.
+/// Polls `tailscale_status_json`; on an interactive login prints the AuthURL
+/// and waits for the user to finish it in a browser.
+async fn start_tailscale_node(args: &Args) -> Result<Node, String> {
+    let mut config = NodeConfig::new(&args.ts_state, &args.ts_hostname);
+    config.control_url = args.ts_control_url.clone();
+    config.auth_key = args.ts_authkey.clone();
+    let node = Node::new(config).map_err(|e| e.to_string())?;
+    if std::env::var_os("DRP_TS_LOG").is_none() {
+        let _ = node.set_log_discard();
+    }
+    node.start().map_err(|e| e.to_string())?;
+    transport::set_tailscale_node(node.clone());
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(args.ts_login_timeout);
+    let mut printed_url = String::new();
+    loop {
+        let status = node.status().map_err(|e| e.to_string())?;
+        if status.backend_state == BackendState::Running {
+            eprintln!(
+                "tailscale: node running (hostname {}, ips {})",
+                status.hostname,
+                status.tailscale_ips.join(", ")
+            );
+            return Ok(node);
+        }
+        if !status.auth_url.is_empty() && status.auth_url != printed_url {
+            printed_url = status.auth_url.clone();
+            eprintln!(
+                "tailscale: sign in at {}  (waiting up to {}s)",
+                status.auth_url, args.ts_login_timeout
+            );
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "tailscale node did not reach Running within {}s (state: {})",
+                args.ts_login_timeout, status.backend_state
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -105,6 +180,18 @@ async fn main() -> ExitCode {
     env_logger::init();
     let args = parse_args();
     let options = options_from(&args);
+
+    let _tailscale_node = if args.tailscale {
+        match start_tailscale_node(&args).await {
+            Ok(node) => Some(node),
+            Err(e) => {
+                eprintln!("tailscale: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
 
     let mut session = match Session::connect(&options).await {
         Ok(s) => s,

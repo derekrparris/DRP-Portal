@@ -1,0 +1,4 @@
+# Pinned libtailscale commit for DRP Portal's embedded tsnet node.
+# Update only together with a successful scripts/validate-tailscale-xcframework.sh run.
+# Source: https://github.com/tailscale/libtailscale
+6e39932dde8ba75d13a79281cb0792d78e74e79f

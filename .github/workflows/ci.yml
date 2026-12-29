@@ -21,9 +21,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+      - name: Build libtailscale xcframework
+        working-directory: .
+        run: bash scripts/build-tailscale.sh
+      - name: Build test control helper
+        working-directory: .
+        run: bash scripts/build-tailscale-testcontrol.sh
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -37,8 +50,23 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+      - name: Build libtailscale xcframework
+        run: bash scripts/build-tailscale.sh
+      - name: Generate UniFFI bindings
+        run: bash scripts/gen-bindings.sh
+      - name: Build Rust xcframework
+        run: bash scripts/build-rust-xcframework.sh
       - name: Generate Xcode project
         working-directory: apple
         run: xcodegen generate
