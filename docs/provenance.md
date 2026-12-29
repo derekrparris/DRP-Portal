@@ -94,3 +94,14 @@ Live High Performance benchmark against the Mac Studio (release build,
 in 2.242 s = 133.8 fps**. That clears the Phase 4 exit criterion (30+ fps on
 LAN). The earlier 10.3 fps was a debug build; the release build also has ARMv8
 AES enabled for the record layer and the Vec-based ZlibStream.
+
+Live exit-criterion tests (2026-12-29, release build, Mac Studio):
+- Clipboard (client → Mac): `drp ... --high-performance --clipboard 'hello from DRP Portal'`
+  reached the Mac — screensharingd log: `clipboard first read 21 bytes out of 21`,
+  `cut text - declare user activity`, `SSAgent_SetPasteboardText_rpc size 21`.
+- Resize: the first attempt got no `0x451` answer because the `0x1d` descriptor had
+  zero physical size (`widthInMillimeters 0.000000` →
+  `SLVirtualDisplayConfiguration ... Invalid size in millimeters` →
+  `Unable to create display configuration`). Fixed: physical size is computed at
+  264 dpi, rotations 7, and a resize narrows the armed/polled region to 1x1 before
+  sending the dynamic descriptor.
