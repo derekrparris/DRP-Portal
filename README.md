@@ -5,14 +5,18 @@ remote desktop client for macOS Screen Sharing, with Tailscale built in.
 
 ## Status
 
-**Phase 2 — iOS app MVP (in progress).** The Rust core speaks RFB 3.3/3.7/3.8
-with VNC-DES, Apple DH (type 30) and Apple RSA-SRP (type 33) authentication,
-decodes Raw/CopyRect/Hextile/ZRLE/zlib frames into a dirty-tile framebuffer,
-and is exposed to Swift through UniFFI. The SwiftUI app has a host library
-(SwiftData + Keychain), add-host flow, a Metal framebuffer renderer, and
-touch input (tap/drag/two-finger scroll/right-click). Tailscale, Apple High
-Performance mode and media streaming land in later phases. See
-[`docs/plan.md`](docs/plan.md).
+**Phase 4 — Apple High Performance mode (framebuffer path).** The Rust core
+speaks RFB 3.3/3.7/3.8 and Apple `RFB 003.889` with VNC-DES, Apple DH (type 30)
+and Apple RSA-SRP (type 33) authentication, activates the AES-128-CBC record
+layer from the `0x44f` rekey, decodes standard and Apple encodings
+(`0x3e8`/`0x3e9`/`0x3ea`, `0x450` cursor, `0x451` layout, clipboard, metadata)
+into a dirty-tile framebuffer, and is exposed to Swift through UniFFI. Tailscale
+runs embedded through libtailscale (tsnet): `drp-tailscale` wraps the C API and
+the loopback SOCKS5 proxy (including UDP ASSOCIATE), and the app has a Tailscale
+sign-in sheet. The SwiftUI app has a host library (SwiftData + Keychain),
+add-host flow, a Metal framebuffer + cursor renderer, and touch input
+(tap/double-tap/drag/two-finger scroll/right-click). Adaptive HEVC/AAC media
+streaming is Phase 5. See [`docs/plan.md`](docs/plan.md).
 
 ## What it will do
 
@@ -39,14 +43,19 @@ Performance mode and media streaming land in later phases. See
 
 ```sh
 # Rust
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+bash scripts/build-tailscale.sh            # libtailscale → Tailscale.xcframework
+bash scripts/build-tailscale-testcontrol.sh  # local test control server for tailnet tests
 cargo test --workspace --manifest-path rust/Cargo.toml
 cargo clippy --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
 cargo deny check --manifest-path rust/Cargo.toml
 
-# Headless harness (Phase 1)
+# Headless harness
 cargo run -p drp-cli -- probe 192.168.1.20 --user derek --password '…'
 cargo run -p drp-cli -- capture 192.168.1.20 --user derek --password '…' --frames 30 --out frame.ppm
+# High Performance mode (Apple 003.889 record layer) and/or Tailscale transport
+cargo run -p drp-cli -- probe 192.168.1.20 --user derek --password '…' --high-performance
+cargo run -p drp-cli -- probe 100.64.0.1 --user derek --password '…' --tailscale --ts-state ./tailscale-state
 
 # Apple
 brew install xcodegen

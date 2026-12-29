@@ -338,6 +338,42 @@ pub fn set_display_configuration(displays: &[DisplayDescriptor]) -> Vec<u8> {
     w.into_vec()
 }
 
+/// Build a `0x10` EncryptedInputEvent carrying a pointer button event with a
+/// click count.
+///
+/// Wire form: `u8 0x10 || u8 (0x01 | clicks<<1) || byte[16] AES-128-ECB(block)`
+/// where the plaintext block is:
+/// ```text
+/// byte 0..6  zero (no key)
+/// byte 6..10 u32::MAX (let the Mac time the event)
+/// byte 10    0xff (pointer marker)
+/// byte 11    button mask
+/// byte 12..14 x (u16 BE)
+/// byte 14..16 y (u16 BE)
+/// ```
+/// The AES key is the record layer's current content key (the authentication
+/// wrap key before the rekey; the rekey's key after it).
+pub fn encrypted_pointer_event(key: &[u8; 16], buttons: u8, x: u16, y: u16, clicks: u8) -> Vec<u8> {
+    use aes::Aes128;
+    use cipher::{BlockEncrypt, KeyInit};
+    let clicks = clicks.clamp(1, 7);
+    let mut block = [0u8; 16];
+    block[6..10].copy_from_slice(&u32::MAX.to_be_bytes());
+    block[10] = 0xff;
+    block[11] = buttons;
+    block[12..14].copy_from_slice(&x.to_be_bytes());
+    block[14..16].copy_from_slice(&y.to_be_bytes());
+    let cipher = <Aes128 as KeyInit>::new(key.into());
+    let mut b = cipher::generic_array::GenericArray::clone_from_slice(&block);
+    cipher.encrypt_block(&mut b);
+
+    let mut out = Vec::with_capacity(18);
+    out.push(c2s::ENCRYPTED_INPUT_EVENT);
+    out.push(0x01 | (clicks << 1));
+    out.extend_from_slice(&b);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +565,27 @@ mod tests {
         let region = &msg[d_start + 2..d_start + 2 + 120];
         assert!(region.starts_with(b"Screen Sharing Virtual Display"));
         assert_eq!(region[30], 0);
+    }
+
+    #[test]
+    fn encrypted_pointer_event_is_18_bytes_and_roundtrips() {
+        let key = [0x11u8; 16];
+        let msg = encrypted_pointer_event(&key, 1, 0x0102, 0x0304, 2);
+        assert_eq!(msg.len(), 18);
+        assert_eq!(msg[0], 0x10);
+        assert_eq!(msg[1], 0x01 | (2 << 1));
+        // Decrypt with ECB to verify the plaintext block.
+        use aes::Aes128;
+        use cipher::{BlockDecrypt, KeyInit};
+        let cipher = <Aes128 as KeyInit>::new(&key.into());
+        let mut b = cipher::generic_array::GenericArray::clone_from_slice(&msg[2..18]);
+        cipher.decrypt_block(&mut b);
+        assert_eq!(&b[0..6], &[0u8; 6]);
+        assert_eq!(&b[6..10], &u32::MAX.to_be_bytes());
+        assert_eq!(b[10], 0xff);
+        assert_eq!(b[11], 1);
+        assert_eq!(u16::from_be_bytes([b[12], b[13]]), 0x0102);
+        assert_eq!(u16::from_be_bytes([b[14], b[15]]), 0x0304);
     }
 
     #[test]

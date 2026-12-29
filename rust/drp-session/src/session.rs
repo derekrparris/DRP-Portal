@@ -147,6 +147,13 @@ pub enum SessionEvent {
     },
 }
 
+/// A cached `0x450` cursor: decoded bitmap plus the hotspot from its STORE.
+struct CachedAppleCursor {
+    bitmap: AppleCursorBitmap,
+    hotspot_x: usize,
+    hotspot_y: usize,
+}
+
 /// What handling one rectangle did.
 enum RectOutcome {
     /// Pixel data was written to the framebuffer.
@@ -174,8 +181,8 @@ pub struct Session {
     wrap_key: Option<[u8; BLOCK]>,
     /// Apple still-image codec streams (`0x3e8`/`0x3e9`/`0x3ea`).
     apple_codecs: AppleCodecStreams,
-    /// `0x450` cursor cache: cache_id → decoded bitmap.
-    apple_cursors: BTreeMap<u32, AppleCursorBitmap>,
+    /// `0x450` cursor cache: cache_id → (bitmap, hotspot).
+    apple_cursors: BTreeMap<u32, CachedAppleCursor>,
     /// Last selected cursor.
     pub cursor: Option<encodings::CursorImage>,
     /// `0x455` keyboard input source (parse-and-cache).
@@ -188,6 +195,9 @@ pub struct Session {
     pub media_announce: Option<MediaStreamAnnounce>,
     /// True once the Apple High Performance record layer is active.
     high_performance: bool,
+    /// Current record-layer content key (also the key for `0x10` encrypted
+    /// input events). Set from the rekey; before that, the auth wrap key.
+    content_key: Option<[u8; BLOCK]>,
 }
 
 impl Session {
@@ -222,6 +232,7 @@ impl Session {
             device_info: None,
             media_announce: None,
             high_performance: false,
+            content_key: None,
         };
 
         let handshake_timeout = Duration::from_secs(20);
@@ -252,6 +263,18 @@ impl Session {
     /// True once the Apple High Performance record layer is active.
     pub fn is_high_performance(&self) -> bool {
         self.high_performance
+    }
+
+    /// The current record-layer content key (for tests and diagnostics).
+    pub fn content_key_for_test(&self) -> Option<[u8; BLOCK]> {
+        self.content_key
+    }
+
+    /// (enc, dec) sequence counters of the record layer (for tests).
+    pub fn record_layer_sequences_for_test(&self) -> Option<(u32, u32)> {
+        self.record_layer
+            .as_ref()
+            .and_then(|l| l.lock().ok().map(|g| g.sequences()))
     }
 
     // ── Low-level buffered I/O ────────────────────────────────────────────
@@ -389,6 +412,10 @@ impl Session {
         self.framebuffer = Framebuffer::new(width as usize, height as usize);
         self.pixel_format = PixelFormat::BGRA8888;
 
+        // Before any rekey the record-layer content key is the authentication
+        // wrap key (the Mac keys the 0x10 event cipher the same way).
+        self.content_key = self.wrap_key;
+
         let apple_hp = options.high_performance
             && matches!(version, ProtocolVersion::Apple3_889)
             && self.wrap_supports_record_layer();
@@ -496,6 +523,7 @@ impl Session {
                         "Apple record layer active (rekey generation {})",
                         rekey.generation
                     );
+                    self.content_key = Some(layer.wrap_key());
                     self.install_record_layer(layer);
                     return Ok(());
                 }
@@ -921,6 +949,7 @@ impl Session {
                     "Apple record layer rekeyed (generation {})",
                     rekey.generation
                 );
+                self.content_key = Some(guard.wrap_key());
                 Ok(RectOutcome::Metadata)
             }
             encoding::APPLE_CURSOR => {
@@ -1025,13 +1054,15 @@ impl Session {
     /// Apply a `0x450` Apple cursor STORE or SELECT.
     fn handle_apple_cursor(&mut self, rect: Rect, cursor: AppleCursor) -> Result<(), SessionError> {
         if cursor.is_select() {
-            if let Some(bitmap) = self.apple_cursors.get(&cursor.cache_id) {
+            // SELECT carries no pixels and zeroed geometry: re-apply the cached
+            // bitmap and its hotspot.
+            if let Some(cached) = self.apple_cursors.get(&cursor.cache_id) {
                 let image = encodings::CursorImage {
-                    width: bitmap.width,
-                    height: bitmap.height,
-                    hotspot_x: 0,
-                    hotspot_y: 0,
-                    bgra: bitmap.bgra.clone(),
+                    width: cached.bitmap.width,
+                    height: cached.bitmap.height,
+                    hotspot_x: cached.hotspot_x,
+                    hotspot_y: cached.hotspot_y,
+                    bgra: cached.bitmap.bgra.clone(),
                 };
                 self.cursor = Some(image.clone());
                 self.events.push(SessionEvent::Cursor(image));
@@ -1040,14 +1071,20 @@ impl Session {
         }
         let bitmap =
             apple_encodings::decode_apple_cursor(rect.width, rect.height, &cursor.payload)?;
-        self.apple_cursors.insert(cursor.cache_id, bitmap.clone());
-        let image = encodings::CursorImage {
-            width: bitmap.width,
-            height: bitmap.height,
+        // The rectangle's x/y carry the hotspot for a STORE.
+        let cached = CachedAppleCursor {
+            bitmap,
             hotspot_x: rect.x,
             hotspot_y: rect.y,
-            bgra: bitmap.bgra,
         };
+        let image = encodings::CursorImage {
+            width: cached.bitmap.width,
+            height: cached.bitmap.height,
+            hotspot_x: cached.hotspot_x,
+            hotspot_y: cached.hotspot_y,
+            bgra: cached.bitmap.bgra.clone(),
+        };
+        self.apple_cursors.insert(cursor.cache_id, cached);
         self.cursor = Some(image.clone());
         self.events.push(SessionEvent::Cursor(image));
         Ok(())
@@ -1064,6 +1101,27 @@ impl Session {
             .await
     }
 
+    /// Pointer event with an explicit click count, sent as Apple's `0x10`
+    /// EncryptedInputEvent when High Performance is active (so the Mac does
+    /// not chain clicks by its own double-click interval), otherwise a plain
+    /// RFB PointerEvent.
+    pub async fn pointer_click_event(
+        &mut self,
+        buttons: u8,
+        x: u16,
+        y: u16,
+        clicks: u8,
+    ) -> Result<(), SessionError> {
+        if self.high_performance {
+            if let Some(key) = self.content_key {
+                return self
+                    .write_all(&apple::encrypted_pointer_event(&key, buttons, x, y, clicks))
+                    .await;
+            }
+        }
+        self.pointer_event(buttons, x, y).await
+    }
+
     pub async fn client_cut_text(&mut self, text: &str) -> Result<(), SessionError> {
         self.write_all(&messages::client_cut_text(text)).await
     }
@@ -1072,6 +1130,31 @@ impl Session {
         let w = self.framebuffer.width() as u16;
         let h = self.framebuffer.height() as u16;
         self.write_all(&messages::framebuffer_update_request(false, 0, 0, w, h))
+            .await
+    }
+
+    /// Request an in-band resize of the (virtual) display in High Performance
+    /// mode: a full dynamic `0x1d` SetDisplayConfiguration descriptor. The
+    /// server answers with `0x451` AppleDisplayLayout carrying the geometry it
+    /// actually applied.
+    pub async fn request_resize(&mut self, width: u16, height: u16) -> Result<(), SessionError> {
+        if !self.high_performance {
+            return Err(SessionError::Protocol(
+                "resize requires Apple High Performance mode".into(),
+            ));
+        }
+        let display = DisplayDescriptor::dynamic_display(width as u32, height as u32, 60.0);
+        self.write_all(&apple::set_display_configuration(&[display]))
+            .await
+    }
+
+    /// Select a display (0x0d SetDisplayMessage) or the combined view.
+    pub async fn select_display(
+        &mut self,
+        combine_all_displays: bool,
+        display_id: u32,
+    ) -> Result<(), SessionError> {
+        self.write_all(&apple::set_display(combine_all_displays, display_id))
             .await
     }
 

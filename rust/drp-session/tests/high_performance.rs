@@ -108,8 +108,22 @@ struct MockHpServer {
     handle: std::thread::JoinHandle<()>,
 }
 
+/// Extra server behaviour after the first update.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Send the first update, then wait for disconnect.
+    Basic,
+    /// After the first update: send a cursor SELECT (cache hit) and a
+    /// mid-session rekey, then read two encrypted input events from the client.
+    SelectAndRekey,
+}
+
 /// Start a mock Apple 003.889 High Performance server.
 fn spawn_hp_server() -> MockHpServer {
+    spawn_hp_server_with(Mode::Basic)
+}
+
+fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
@@ -310,7 +324,65 @@ fn spawn_hp_server() -> MockHpServer {
         let records = layer.encrypt_message(&update.into_vec());
         write_all(&mut sock, &records);
 
-        // 12. Wait for the client to disconnect (it closes after the frame).
+        // The client re-arms the sender on every 0x451: AutoFrameBufferUpdate
+        // (0x09) + a non-incremental FramebufferUpdateRequest (0x03).
+        let rearm1 = read_record(&mut sock, &mut layer);
+        assert_eq!(rearm1[0], 0x09, "re-arm: AutoFrameBufferUpdate");
+        let rearm2 = read_record(&mut sock, &mut layer);
+        assert_eq!(rearm2[0], 0x03, "re-arm: FramebufferUpdateRequest");
+
+        if let Mode::SelectAndRekey = mode {
+            // 12. Send a cursor SELECT for the cached 0x3e8 shape (no pixels),
+            //     and a second rekey (generation 2) wrapped under the current
+            //     key, then another update with a cursor SELECT under the new key.
+            let mut sel = Writer::new();
+            sel.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+            sel.u16(0)
+                .u16(0)
+                .u16(0)
+                .u16(0)
+                .i32(encoding::APPLE_CURSOR)
+                .u32(0x3e8)
+                .u32(0);
+            let records = layer.encrypt_message(&sel.into_vec());
+            write_all(&mut sock, &records);
+
+            let key2 = [0x77u8; BLOCK];
+            let iv2 = [0x66u8; BLOCK];
+            let wrap = layer.wrap_key();
+            let mut rekey_body = Vec::new();
+            rekey_body.extend_from_slice(&2u32.to_be_bytes());
+            rekey_body.extend_from_slice(&ecb_encrypt_block(&wrap, &key2));
+            rekey_body.extend_from_slice(&ecb_encrypt_block(&wrap, &iv2));
+
+            let mut rk = Writer::new();
+            rk.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+            rk.u16(0)
+                .u16(0)
+                .u16(0)
+                .u16(0)
+                .i32(encoding::APPLE_ENCRYPTION_INFO)
+                .bytes(&rekey_body);
+            let records = layer.encrypt_message(&rk.into_vec());
+            write_all(&mut sock, &records);
+            layer.apply_rekey(&rekey_body).expect("server second rekey");
+
+            // Read two encrypted input events (pointer press/release) sent
+            // under the new content key.
+            for expected_mask in [1u8, 0u8] {
+                let msg = read_record(&mut sock, &mut layer);
+                assert_eq!(msg[0], 0x10, "expected 0x10 EncryptedInputEvent");
+                assert_eq!(msg.len(), 18);
+                // Decrypt the block with the new content key (AES-128-ECB).
+                let mut block = [0u8; BLOCK];
+                block.copy_from_slice(&msg[2..18]);
+                let plain = drp_protocol::record_layer::ecb_decrypt_block(&key2, &block);
+                assert_eq!(plain[10], 0xff, "pointer marker");
+                assert_eq!(plain[11], expected_mask, "button mask");
+            }
+        }
+
+        // 13. Wait for the client to disconnect (it closes after the frame).
         let mut drain = [0u8; 64];
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = sock.read(&mut drain);
@@ -383,4 +455,74 @@ async fn high_performance_session_activates_record_layer_and_decodes_apple_rects
     let _ = session.disconnect().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = srv.handle.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cursor_select_mid_session_rekey_and_click_events() {
+    let srv = spawn_hp_server_with(Mode::SelectAndRekey);
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        credentials: Credentials {
+            username: "derek".into(),
+            password: "hunter2".into(),
+        },
+        auth_preference: AuthPreference::Account,
+        transport: TransportKind::Tcp,
+        high_performance: true,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    assert!(session.is_high_performance());
+
+    let mut cursor_events = 0usize;
+    let mut saw_frame = false;
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        for ev in session.take_events() {
+            match ev {
+                SessionEvent::Frame => saw_frame = true,
+                SessionEvent::Cursor(_) => cursor_events += 1,
+                _ => {}
+            }
+        }
+        // Stop once the SELECT update and the mid-session rekey arrived.
+        if saw_frame
+            && cursor_events >= 2
+            && session.content_key_for_test() == Some([0x77u8; BLOCK])
+        {
+            break;
+        }
+    }
+    assert!(saw_frame, "expected the first frame");
+    assert!(cursor_events >= 2, "expected STORE + SELECT cursor events");
+
+    // The SELECT re-applied the cached hotspot (rect x=0,y=0 for the STORE).
+    let cursor = session.cursor.clone().expect("cursor");
+    assert_eq!((cursor.width, cursor.height), (2, 1));
+    assert_eq!(&cursor.bgra[..4], &[10, 20, 30, 128]);
+
+    // The mid-session rekey was applied: the record layer is still active and
+    // the content key rotated to the rekey's key (0x77..).
+    assert_eq!(session.content_key_for_test(), Some([0x77u8; BLOCK]));
+
+    // Send a click with count 2: goes out as 0x10 encrypted under the new key.
+    session
+        .pointer_click_event(1, 10, 20, 2)
+        .await
+        .expect("click down");
+    session
+        .pointer_click_event(0, 10, 20, 2)
+        .await
+        .expect("click up");
+
+    // Let the server read the two events and finish.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    srv.handle.join().expect("server thread");
 }

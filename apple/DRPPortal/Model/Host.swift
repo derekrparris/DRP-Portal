@@ -14,7 +14,7 @@ final class Host {
     var authModeRaw: String
     var qualityRaw: String
     /// "direct" or "tailscale" — how to reach the host.
-    var transportRaw: String
+    var transportRaw: String = TransportChoice.direct.rawValue
     var lastConnectedAt: Date?
     var createdAt: Date
 

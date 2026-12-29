@@ -89,6 +89,19 @@ final class PortalSessionModel {
         session?.pointerEvent(buttons: buttons, x: x, y: y)
     }
 
+    /// Pointer event with an explicit click count (Apple 0x10 in High
+    /// Performance mode so the Mac does not chain clicks itself).
+    func sendPointerClick(buttons: UInt8, x: UInt16, y: UInt16, clicks: UInt8) {
+        pointerX = Int(x)
+        pointerY = Int(y)
+        session?.pointerClickEvent(buttons: buttons, x: x, y: y, clicks: clicks)
+    }
+
+    /// Ask the server to resize the virtual display (High Performance only).
+    func requestResize(width: UInt16, height: UInt16) {
+        session?.requestResize(width: width, height: height)
+    }
+
     func sendCutText(_ text: String) {
         session?.clientCutText(text: text)
     }

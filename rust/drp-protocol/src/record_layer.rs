@@ -279,8 +279,9 @@ impl RecordLayer {
     }
 }
 
-/// AES-128-ECB single-block decrypt (no padding).
-fn ecb_decrypt_block(key: &[u8; BLOCK], block: &[u8; BLOCK]) -> [u8; BLOCK] {
+/// AES-128-ECB single-block decrypt (no padding) — used to unwrap rekey halves
+/// and to verify `0x10` encrypted input events.
+pub fn ecb_decrypt_block(key: &[u8; BLOCK], block: &[u8; BLOCK]) -> [u8; BLOCK] {
     use cipher::BlockDecrypt;
     let cipher = <Aes128 as KeyInit>::new(key.into());
     let mut b = cipher::generic_array::GenericArray::clone_from_slice(block);

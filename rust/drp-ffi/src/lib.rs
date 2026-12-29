@@ -150,10 +150,27 @@ pub trait SessionListener: Send + Sync {
 }
 
 enum Command {
-    Key { down: bool, keysym: u32 },
-    Pointer { buttons: u8, x: u16, y: u16 },
+    Key {
+        down: bool,
+        keysym: u32,
+    },
+    Pointer {
+        buttons: u8,
+        x: u16,
+        y: u16,
+    },
+    PointerClick {
+        buttons: u8,
+        x: u16,
+        y: u16,
+        clicks: u8,
+    },
     CutText(String),
     Refresh,
+    Resize {
+        width: u16,
+        height: u16,
+    },
     Disconnect,
 }
 
@@ -188,6 +205,22 @@ impl PortalSession {
 
     pub fn pointer_event(&self, buttons: u8, x: u16, y: u16) {
         let _ = self.commands.send(Command::Pointer { buttons, x, y });
+    }
+
+    /// Pointer event with an explicit click count (Apple `0x10` in High
+    /// Performance mode, plain PointerEvent otherwise).
+    pub fn pointer_click_event(&self, buttons: u8, x: u16, y: u16, clicks: u8) {
+        let _ = self.commands.send(Command::PointerClick {
+            buttons,
+            x,
+            y,
+            clicks,
+        });
+    }
+
+    /// Request an in-band resize in High Performance mode.
+    pub fn request_resize(&self, width: u16, height: u16) {
+        let _ = self.commands.send(Command::Resize { width, height });
     }
 
     pub fn client_cut_text(&self, text: String) {
@@ -312,6 +345,17 @@ async fn run_session(
                 }
                 Command::Pointer { buttons, x, y } => {
                     let _ = session.pointer_event(buttons, x, y).await;
+                }
+                Command::PointerClick {
+                    buttons,
+                    x,
+                    y,
+                    clicks,
+                } => {
+                    let _ = session.pointer_click_event(buttons, x, y, clicks).await;
+                }
+                Command::Resize { width, height } => {
+                    let _ = session.request_resize(width, height).await;
                 }
                 Command::CutText(text) => {
                     let _ = session.client_cut_text(&text).await;

@@ -30,6 +30,13 @@ struct RemoteInputView: UIViewRepresentable {
         twoTap.numberOfTouchesRequired = 2
         view.addGestureRecognizer(twoTap)
 
+        // Double tap = double click (click count 2 in the Apple input event).
+        let doubleTap = UITapGestureRecognizer(target: c, action: #selector(Coordinator.handleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.numberOfTouchesRequired = 1
+        view.addGestureRecognizer(doubleTap)
+        tap.require(toFail: doubleTap)
+
         let drag = UIPanGestureRecognizer(target: c, action: #selector(Coordinator.handleDrag(_:)))
         drag.minimumNumberOfTouches = 1
         drag.maximumNumberOfTouches = 1
@@ -75,14 +82,15 @@ struct RemoteInputView: UIViewRepresentable {
 
         @objc func handleTap(_ g: UITapGestureRecognizer) {
             guard let (x, y) = remotePoint(g.location(in: view)) else { return }
-            model.sendPointer(buttons: 1, x: x, y: y)
-            model.sendPointer(buttons: 0, x: x, y: y)
+            let clicks = UInt8(min(max(g.numberOfTapsRequired, 1), 7))
+            model.sendPointerClick(buttons: 1, x: x, y: y, clicks: clicks)
+            model.sendPointerClick(buttons: 0, x: x, y: y, clicks: clicks)
         }
 
         @objc func handleTwoFingerTap(_ g: UITapGestureRecognizer) {
             guard let (x, y) = remotePoint(g.location(in: view)) else { return }
-            model.sendPointer(buttons: 4, x: x, y: y) // right button
-            model.sendPointer(buttons: 0, x: x, y: y)
+            model.sendPointerClick(buttons: 4, x: x, y: y, clicks: 1) // right button
+            model.sendPointerClick(buttons: 0, x: x, y: y, clicks: 1)
         }
 
         @objc func handleDrag(_ g: UIPanGestureRecognizer) {
