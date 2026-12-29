@@ -105,3 +105,11 @@ Live exit-criterion tests (2026-12-29, release build, Mac Studio):
   `Unable to create display configuration`). Fixed: physical size is computed at
   264 dpi, rotations 7, and a resize narrows the armed/polled region to 1x1 before
   sending the dynamic descriptor.
+
+Live resize retest (2026-12-29, release build, after the descriptor fix):
+`drp capture ... --high-performance --frames 3 --resize 1920x1080 --out hp-resize.ppm`
+printed `resize: requesting 1920x1080`, `resize: server applied 1920x1080`, and
+`frame: 1920x1080 (2057228 non-black pixels, checksum 09e153b5113a92d2)`; the
+written PPM is a valid 1920x1080 image with real desktop content. Phase 4 exit
+criteria are now all confirmed live: 133.8 fps at 3840x2160, mid-session resize
+(3840x2160 -> 1920x1080), and clipboard text to the Mac.
