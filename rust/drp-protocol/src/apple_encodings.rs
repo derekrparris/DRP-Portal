@@ -30,10 +30,11 @@ pub struct DisplayLayoutRecord {
     /// Viewer scale factor (1.0 when unset).
     pub scale_factor: f64,
     pub display_id: u32,
-    /// Global bounds (x, y, w, h).
-    pub global_bounds: (u16, u16, u16, u16),
-    /// Scaled bounds (x, y, w, h).
-    pub scaled_bounds: (u16, u16, u16, u16),
+    /// Logical bounds in points as `(top, left, bottom, right)` (signed: a
+    /// screen left of or above the main one has negative coordinates).
+    pub global_bounds: (i16, i16, i16, i16),
+    /// Backing bounds in framebuffer pixels, same order, never negative.
+    pub scaled_bounds: (i16, i16, i16, i16),
     /// Bit 0 = main display, bit 1 = in mirror set.
     pub flags: u32,
     pub bits_per_pixel: u8,
@@ -104,8 +105,8 @@ impl DisplayLayout {
             let scale_or_refresh = r.f64()?;
             let scale_factor = r.f64()?;
             let display_id = r.u32()?;
-            let global_bounds = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
-            let scaled_bounds = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+            let global_bounds = (r.i16()?, r.i16()?, r.i16()?, r.i16()?);
+            let scaled_bounds = (r.i16()?, r.i16()?, r.i16()?, r.i16()?);
             let flags = r.u32()?;
             let bits_per_pixel = r.u8()?;
             let depth = r.u8()?;

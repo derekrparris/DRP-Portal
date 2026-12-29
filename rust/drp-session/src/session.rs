@@ -1158,6 +1158,18 @@ impl Session {
             .await
     }
 
+    /// Switch the Mac's keyboard input source for this session (`0x1a
+    /// SetKeyboardInputSource`), e.g. `com.apple.keylayout.ABC`.
+    pub async fn set_keyboard_input_source(&mut self, source_id: &str) -> Result<(), SessionError> {
+        if !self.high_performance {
+            return Err(SessionError::Protocol(
+                "keyboard input source requires Apple High Performance mode".into(),
+            ));
+        }
+        self.write_all(&apple::set_keyboard_input_source(source_id))
+            .await
+    }
+
     pub async fn disconnect(mut self) -> Result<(), SessionError> {
         self.state = SessionState::Closed;
         let _ = self.conn.writer.shutdown().await;
