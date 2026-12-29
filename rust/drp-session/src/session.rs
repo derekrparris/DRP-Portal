@@ -1003,6 +1003,9 @@ impl Session {
                 self.display_layout = Some(layout);
                 // Re-arm the server's framebuffer sender so cursor updates
                 // (0x450) keep flowing across display/session transitions.
+                // Native also re-sends SetPixelFormat at each layout.
+                self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
+                    .await?;
                 self.write_all(&apple::auto_framebuffer_update(
                     apple::PUSH_INTERVAL_MEDIA_US,
                     0,

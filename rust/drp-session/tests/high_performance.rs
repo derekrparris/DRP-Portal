@@ -332,8 +332,11 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
         let records = layer.encrypt_message(&update.into_vec());
         write_all(&mut sock, &records);
 
-        // The client re-arms the sender on every 0x451: AutoFrameBufferUpdate
-        // (0x09) + a non-incremental FramebufferUpdateRequest (0x03).
+        // The client re-arms the sender on every 0x451: SetPixelFormat (0x00),
+        // AutoFrameBufferUpdate (0x09) + a non-incremental
+        // FramebufferUpdateRequest (0x03).
+        let rearm0 = read_record(&mut sock, &mut layer);
+        assert_eq!(rearm0[0], 0x00, "re-arm: SetPixelFormat");
         let rearm1 = read_record(&mut sock, &mut layer);
         assert_eq!(rearm1[0], 0x09, "re-arm: AutoFrameBufferUpdate");
         let rearm2 = read_record(&mut sock, &mut layer);
