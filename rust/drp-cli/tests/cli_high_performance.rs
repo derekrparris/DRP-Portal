@@ -47,6 +47,11 @@ fn write_all(s: &mut std::net::TcpStream, b: &[u8]) {
 /// Mock Apple 003.889 HP server: Apple DH auth, prelude, rekey, record layer,
 /// encrypted preface, one 4x2 framebuffer update (red left column, green right).
 fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
+    spawn_server_with(false)
+}
+
+/// Same mock, optionally answering a dynamic resize request (0x1d) with a 0x451 layout.
+fn spawn_server_with(answer_resize: bool) -> (u16, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
@@ -177,6 +182,59 @@ fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
         let records = layer.encrypt_message(&upd.into_vec());
         write_all(&mut sock, &records);
 
+        if answer_resize {
+            // The CLI sends a dynamic 0x1d after the first frame.
+            let lb = read_exact(&mut sock, 2);
+            let len = u16::from_be_bytes([lb[0], lb[1]]) as usize;
+            let ct = read_exact(&mut sock, len);
+            let req = layer.decrypt(&ct).expect("decrypt resize request");
+            assert_eq!(req[0], 0x1d, "expected SetDisplayConfiguration");
+            // Answer with a 0x451 layout at 8x4 backing (4x2 scaled).
+            let mut lp = Writer::new();
+            lp.u16(0x14 + 0x38)
+                .u16(5)
+                .u16(4)
+                .u16(2)
+                .u16(8)
+                .u16(4)
+                .u32(0xffffffff)
+                .u32(0x5)
+                .u16(1)
+                .f64(2.0)
+                .f64(1.0)
+                .u32(42)
+                .u16(0)
+                .u16(0)
+                .u16(4)
+                .u16(2)
+                .u16(0)
+                .u16(0)
+                .u16(8)
+                .u16(4)
+                .u32(1)
+                .u8(32)
+                .u8(24)
+                .u8(0)
+                .u8(1)
+                .u16(255)
+                .u16(255)
+                .u16(255)
+                .u8(16)
+                .u8(8)
+                .u8(0)
+                .zeros(3);
+            let mut upd = Writer::new();
+            upd.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+            upd.u16(0)
+                .u16(0)
+                .u16(8)
+                .u16(4)
+                .i32(encoding::APPLE_DISPLAY_LAYOUT)
+                .bytes(&lp.into_vec());
+            let records = layer.encrypt_message(&upd.into_vec());
+            write_all(&mut sock, &records);
+        }
+
         let mut drain = [0u8; 64];
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = sock.read(&mut drain);
@@ -230,5 +288,42 @@ fn cli_probe_and_capture_high_performance() {
     // Bottom row is identical (same row repeated).
     assert_eq!(&pixels[..12], &pixels[12..24]);
 
+    let _ = handle.join();
+}
+
+#[test]
+fn cli_resize_flag_requests_and_reports_layout() {
+    let (port, handle) = spawn_server_with(true);
+    let bin = env!("CARGO_BIN_EXE_drp");
+    let output = Command::new(bin)
+        .args([
+            "capture",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--user",
+            "derek",
+            "--password",
+            "hunter2",
+            "--high-performance",
+            "--frames",
+            "1",
+            "--resize",
+            "640x360",
+        ])
+        .output()
+        .expect("run drp");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "drp failed: {stderr}");
+    assert!(
+        stdout.contains("resize:         requesting 640x360"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("resize:         server applied 8x4"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("frame:          8x4"), "stdout: {stdout}");
     let _ = handle.join();
 }
