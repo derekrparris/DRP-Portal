@@ -456,6 +456,7 @@ async fn run_session(
                     audio_keys: keys.audio_keys,
                     video_keys: keys.video_keys,
                     route,
+                    strips: false,
                 },
             )
             .await

@@ -73,7 +73,9 @@ pub enum MediaPayload {
 /// Reassembles HEVC NAL units from RTP payloads in Apple's DONL layout.
 #[derive(Default)]
 pub struct HevcDepacketizer {
-    next_sequence: Option<u16>,
+    /// (SSRC, next expected sequence number). RTP sequence numbers are per
+    /// SSRC; a change of SSRC starts a fresh sequence space (not a loss).
+    next_sequence: Option<(u32, u16)>,
     timestamp: Option<u32>,
     fragment: Option<Vec<u8>>,
     /// Decoding-order number of the picture in flight.
@@ -114,15 +116,27 @@ impl HevcDepacketizer {
     /// bit ends a picture.
     pub fn push(&mut self, header: &RtpHeader, payload: &[u8]) -> PushResult {
         let mut lost = false;
-        if let Some(expected) = self.next_sequence {
-            let ahead = header.sequence.wrapping_sub(expected);
-            if ahead >= 0x8000 {
-                // Duplicate or late packet.
-                return PushResult::Ignored;
+        match self.next_sequence {
+            Some((ssrc, expected)) if ssrc == header.ssrc => {
+                let ahead = header.sequence.wrapping_sub(expected);
+                if ahead >= 0x8000 {
+                    // Duplicate or late packet.
+                    return PushResult::Ignored;
+                }
+                lost = ahead != 0;
             }
-            lost = ahead != 0;
+            Some((ssrc, _)) if ssrc != header.ssrc => {
+                // A different SSRC (e.g. the next strip or a new stream):
+                // its sequence space is independent, so do not count a loss.
+                // Flush any partial picture from the previous SSRC.
+                if !self.unit.is_empty() || self.fragment.is_some() {
+                    self.damaged = true;
+                }
+                self.fragment = None;
+            }
+            Some(_) | None => {}
         }
-        self.next_sequence = Some(header.sequence.wrapping_add(1));
+        self.next_sequence = Some((header.ssrc, header.sequence.wrapping_add(1)));
 
         if self.timestamp.is_some_and(|ts| ts != header.timestamp) && !self.unit.is_empty() {
             // The previous picture's last packet never came.
@@ -410,6 +424,24 @@ mod tests {
         assert_eq!(AAC_ELD_CHANNELS, 2);
         assert_eq!(PAYLOAD_HEVC, 100);
         assert_eq!(PAYLOAD_AAC_ELD, 101);
+    }
+
+    #[test]
+    fn ssrc_change_does_not_count_as_loss() {
+        let mut d = HevcDepacketizer::without_donl();
+        let payload = vec![NAL_IDR_W_RADL << 1, 0x01, 0xaa];
+        let mut h1 = header(1, 1000, true);
+        h1.ssrc = 0x11111111;
+        assert!(matches!(d.push(&h1, &payload), PushResult::Unit(_)));
+        // A new SSRC with its own sequence space starting at 500: not a loss.
+        let mut h2 = header(500, 2000, true);
+        h2.ssrc = 0x22222222;
+        assert!(matches!(d.push(&h2, &payload), PushResult::Unit(_)));
+        // Back to the first SSRC with the next sequence: still no loss.
+        let mut h3 = header(2, 3000, true);
+        h3.ssrc = 0x11111111;
+        // Note: the first SSRC's next expected sequence is 2, so this matches.
+        assert!(matches!(d.push(&h3, &payload), PushResult::Unit(_)));
     }
 
     #[test]

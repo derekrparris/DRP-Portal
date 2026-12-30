@@ -5,7 +5,7 @@ remote desktop client for macOS Screen Sharing, with Tailscale built in.
 
 ## Status
 
-**Phase 4 — Apple High Performance mode (framebuffer path).** The Rust core
+**Phase 5 — Adaptive media (HEVC/SRTP/UDP + audio).** The Rust core
 speaks RFB 3.3/3.7/3.8 and Apple `RFB 003.889` with VNC-DES, Apple DH (type 30)
 and Apple RSA-SRP (type 33) authentication, activates the AES-128-CBC record
 layer from the `0x44f` rekey, decodes standard and Apple encodings
@@ -15,8 +15,11 @@ runs embedded through libtailscale (tsnet): `drp-tailscale` wraps the C API and
 the loopback SOCKS5 proxy (including UDP ASSOCIATE), and the app has a Tailscale
 sign-in sheet. The SwiftUI app has a host library (SwiftData + Keychain),
 add-host flow, a Metal framebuffer + cursor renderer, and touch input
-(tap/double-tap/drag/two-finger scroll/right-click). Adaptive HEVC/AAC media
-streaming is Phase 5. See [`docs/plan.md`](docs/plan.md).
+(tap/double-tap/drag/two-finger scroll/right-click). Adaptive media adds the
+`0x1c` MediaStreamOptions offer, RFC 3711 SRTP (AES-256-CM + HMAC-SHA1-80),
+HEVC over RTP (Apple's DONL variant) and AAC-ELD depacketization, a UDP media
+session (direct or through tsnet's SOCKS5 UDP ASSOCIATE), and Swift
+VideoToolbox/AudioToolbox decoders. See [`docs/plan.md`](docs/plan.md).
 
 ## What it will do
 

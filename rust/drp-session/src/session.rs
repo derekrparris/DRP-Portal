@@ -1234,7 +1234,9 @@ impl Session {
             audio_ssrc: rand::RngCore::next_u32(&mut rand::rngs::OsRng),
             audio_keys: (key(), key()),
             videos,
-            strips: true,
+            // One picture of the whole display on one SSRC (tilesPerFrame 1):
+            // simpler than the four-strip mode and fully supported by the Mac.
+            strips: false,
             codec: drp_protocol::media_options::VideoCodec::Hevc,
             flags: drp_protocol::media_options::FLAGS,
         };

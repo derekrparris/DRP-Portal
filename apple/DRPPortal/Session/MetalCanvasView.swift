@@ -31,6 +31,9 @@ struct MetalCanvasView: UIViewRepresentable {
         model.onCursor = { [weak coordinator = context.coordinator] in
             coordinator?.consumeCursor(from: model)
         }
+        model.onVideoFrame = { [weak coordinator = context.coordinator] in
+            coordinator?.consumeVideoFrame(from: model)
+        }
         return view
     }
 
@@ -58,6 +61,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var cursorHeight = 0
     private var cursorHotspot = CGPoint.zero
     private var pendingCursor: CursorUpdateFfi?
+
+    // Latest VideoToolbox-decoded frame (BGRA), uploaded to `texture`.
+    private var pendingVideoFrame: CVPixelBuffer?
 
     override init() {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -88,6 +94,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let cursor = model.cursor else { return }
         lock.lock()
         pendingCursor = cursor
+        lock.unlock()
+    }
+
+    /// Called when VideoToolbox delivers a decoded HEVC frame.
+    func consumeVideoFrame(from model: PortalSessionModel) {
+        guard let frame = model.pendingVideoFrame else { return }
+        model.pendingVideoFrame = nil
+        lock.lock()
+        pendingVideoFrame = frame
         lock.unlock()
     }
 
@@ -169,6 +184,16 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         guard let model else { return }
+
+        // A decoded media-stream frame (BGRA) replaces the framebuffer picture.
+        lock.lock()
+        let videoFrame = pendingVideoFrame
+        pendingVideoFrame = nil
+        lock.unlock()
+        if let videoFrame {
+            uploadVideoFrame(videoFrame)
+        }
+
         let width = model.desktopWidth
         let height = model.desktopHeight
         ensureTexture(width: width, height: height)
@@ -233,6 +258,28 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
         command.present(drawable)
         command.commit()
+    }
+
+    /// Upload a decoded CVPixelBuffer (32BGRA) into the framebuffer texture.
+    private func uploadVideoFrame(_ pixelBuffer: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer), w > 0, h > 0 else { return }
+        ensureTexture(width: w, height: h)
+        guard let texture else { return }
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, w, h),
+            mipmapLevel: 0,
+            withBytes: base,
+            bytesPerRow: bytesPerRow
+        )
+        // Tiles from the RFB framebuffer are stale for this frame.
+        lock.lock()
+        pending.removeAll()
+        lock.unlock()
     }
 
     /// Create/upload the cursor texture from a `CursorUpdateFfi` (BGRA + alpha).

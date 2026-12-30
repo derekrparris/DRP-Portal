@@ -179,8 +179,11 @@ final class HEVCDecoder {
         if let session {
             VTDecompressionSessionInvalidate(session)
         }
+        // Ask VideoToolbox for BGRA output: the Metal renderer uploads it
+        // straight into its bgra8Unorm texture. (The stream itself is HEVC
+        // RExt 4:4:4; VideoToolbox does the colour conversion.)
         let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
             kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
         ]
         var newSession: VTDecompressionSession?

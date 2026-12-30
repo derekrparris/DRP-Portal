@@ -145,6 +145,9 @@ pub struct MediaSessionConfig {
     pub video_keys: KeyPair,
     /// How to reach the Mac's UDP ports.
     pub route: MediaUdpRoute,
+    /// True when the offer asked for four strips (Apple's DONL RTP layout);
+    /// false for one picture of the whole display (stock RFC 7798).
+    pub strips: bool,
 }
 
 /// Handle to the running media receivers.
@@ -159,6 +162,7 @@ impl MediaSession {
     pub async fn start(config: MediaSessionConfig) -> Result<Self, MediaError> {
         let events = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let strips = config.strips;
 
         let audio_socket =
             open_socket(&config.route, config.audio_port, config.audio_local_port).await?;
@@ -188,7 +192,7 @@ impl MediaSession {
                 &config.video_keys.0,
             )));
             tasks.push(tokio::spawn(async move {
-                video_loop(video_socket, srtp, rtcp, sender, events, shutdown).await;
+                video_loop(video_socket, srtp, rtcp, sender, events, shutdown, strips).await;
             }));
         }
 
@@ -331,6 +335,7 @@ async fn audio_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn video_loop(
     socket: MediaSocket,
     mut srtp: SrtpReceiver,
@@ -338,9 +343,16 @@ async fn video_loop(
     sender: Arc<tokio::sync::Mutex<SrtcpSender>>,
     events: Arc<Mutex<Vec<MediaEvent>>>,
     shutdown: Arc<AtomicBool>,
+    strips: bool,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
-    let mut depacketizer = HevcDepacketizer::new();
+    // Apple's four-strip stream carries a DONL after the payload header; a
+    // one-tile stream is stock RFC 7798 (no DONL).
+    let mut depacketizer = if strips {
+        HevcDepacketizer::new()
+    } else {
+        HevcDepacketizer::without_donl()
+    };
     let media_ssrc = Arc::new(AtomicU32::new(0));
     let mut last_report = tokio::time::Instant::now();
     let viewer_ssrc = 0x4452_5031u32; // "DRP1" — our RTCP sender SSRC

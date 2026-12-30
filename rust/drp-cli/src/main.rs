@@ -440,6 +440,7 @@ async fn main() -> ExitCode {
                     audio_keys: keys.audio_keys,
                     video_keys: keys.video_keys,
                     route,
+                    strips: false,
                 },
             )
             .await

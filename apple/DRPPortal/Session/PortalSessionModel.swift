@@ -39,6 +39,7 @@ final class PortalSessionModel {
     /// (consumed by the renderer), plus the AAC-ELD decoder.
     let videoDecoder = HEVCDecoder()
     let audioDecoder = AACELDDecoder()
+    let audioPlayer = AudioPlayer()
     @ObservationIgnored nonisolated(unsafe) var pendingVideoFrame: CVPixelBuffer?
     @ObservationIgnored nonisolated(unsafe) var onVideoFrame: (() -> Void)?
     private(set) var videoFramesDecoded = 0
@@ -84,6 +85,10 @@ final class PortalSessionModel {
             self.videoFramesDecoded += 1
             self.onVideoFrame?()
         }
+        // Decoded AAC-ELD PCM goes to the audio player.
+        audioDecoder.onSamples = { [weak self] samples, frames in
+            self?.audioPlayer.play(samples: samples, frames: frames)
+        }
         let listener = Listener { [weak self] event in
             Task { @MainActor in self?.handle(event) }
         }
@@ -97,6 +102,7 @@ final class PortalSessionModel {
         listener = nil
         videoDecoder.invalidate()
         audioDecoder.invalidate()
+        audioPlayer.stop()
         phase = .closed
     }
 

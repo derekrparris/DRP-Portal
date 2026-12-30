@@ -282,7 +282,8 @@ fn spawn_media_server() -> MockMediaServer {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            // Video: single NAL (IDR_W_RADL = 19) with Apple's DONL layout.
+            // Video: single NAL (IDR_W_RADL = 19). One-tile stream: stock RFC
+            // 7798, no DONL.
             let mut rtp = Vec::new();
             rtp.push(0x80); // V=2
             rtp.push(0x80 | PAYLOAD_HEVC); // marker + PT 100
@@ -291,7 +292,6 @@ fn spawn_media_server() -> MockMediaServer {
             rtp.extend_from_slice(&video_ssrc.to_be_bytes());
             let payload_start = rtp.len();
             rtp.extend_from_slice(&[(19 << 1), 0x01]); // NAL header: IDR_W_RADL
-            rtp.extend_from_slice(&7u16.to_be_bytes()); // DONL
             rtp.extend_from_slice(&[0xaa, 0xbb, 0xcc]); // NAL body
             video_sender
                 .protect(&mut rtp, seq, payload_start)
@@ -385,6 +385,7 @@ async fn media_negotiation_and_srtp_video_audio_delivery() {
         route: MediaUdpRoute::Direct {
             peer: session.peer_addr().expect("peer addr"),
         },
+        strips: false,
     })
     .await
     .expect("start media receivers");
@@ -400,7 +401,7 @@ async fn media_negotiation_and_srtp_video_audio_delivery() {
                     nals, irap, don, ..
                 } => {
                     assert!(irap, "IDR expected");
-                    assert_eq!(don, Some(7));
+                    assert_eq!(don, None, "one-tile stream carries no DONL");
                     assert_eq!(nals.len(), 1);
                     assert_eq!(nals[0], vec![(19 << 1), 0x01, 0xaa, 0xbb, 0xcc]);
                     got_video = true;
