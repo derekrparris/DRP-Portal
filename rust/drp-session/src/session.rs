@@ -1262,14 +1262,22 @@ impl Session {
     /// tailnet connection.
     pub fn media_route(&self, host: &str) -> Option<crate::media_session::MediaUdpRoute> {
         if let Some(peer) = self.conn.peer {
-            Some(crate::media_session::MediaUdpRoute::Direct { peer })
-        } else {
-            let loopback = transport::tailscale_loopback()?;
-            Some(crate::media_session::MediaUdpRoute::Socks5 {
-                loopback,
-                host: host.to_string(),
-            })
+            return Some(crate::media_session::MediaUdpRoute::Direct { peer });
         }
+        // Tailnet: the Mac's media stack binds connected UDP sockets to the
+        // viewer's media port (5900 audio / 5901 video), so the source port
+        // must equal the media port. Bind it inside the tsnet netstack.
+        if let Some(node) = transport::tailscale_node() {
+            return Some(crate::media_session::MediaUdpRoute::TailnetPacket {
+                node,
+                host: host.to_string(),
+            });
+        }
+        let loopback = transport::tailscale_loopback()?;
+        Some(crate::media_session::MediaUdpRoute::Socks5 {
+            loopback,
+            host: host.to_string(),
+        })
     }
 
     /// The current media offer's key pairs, if `start_media` was called.

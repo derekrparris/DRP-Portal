@@ -14,10 +14,12 @@
 
 pub mod ffi;
 pub mod node;
+pub mod packet;
 pub mod socks5;
 pub mod status;
 
 pub use node::{Loopback, Node, NodeConfig, TailscaleError};
+pub use packet::PacketSocket;
 pub use status::{BackendState, Peer, Status};
 
 /// Default SOCKS5 username for the tsnet loopback proxy.

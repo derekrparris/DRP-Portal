@@ -60,6 +60,16 @@ unsafe extern "C" {
         local_api_cred_out: *mut c_char,
     ) -> c_int;
 
+    /// DRP Portal patch: bind a UDP port in the tsnet userspace netstack and
+    /// get a socketpair fd for framed datagrams (see
+    /// scripts/libtailscale-patches/udp_packet.go).
+    pub fn tailscale_listen_packet(
+        sd: Tailscale,
+        network: *const c_char,
+        addr: *const c_char,
+        conn_out: *mut TailscaleConn,
+    ) -> c_int;
+
     pub fn tailscale_status_json(sd: Tailscale, json_out: *mut *mut c_char) -> c_int;
     pub fn tailscale_errmsg(sd: Tailscale, buf: *mut c_char, buflen: usize) -> c_int;
 }

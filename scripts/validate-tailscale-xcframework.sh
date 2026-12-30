@@ -92,7 +92,7 @@ for slice in "$XCFW"/ios-arm64 "$XCFW"/ios-arm64_x86_64-simulator "$XCFW"/macos-
   for sym in _tailscale_new _tailscale_start _tailscale_close _tailscale_set_dir \
              _tailscale_set_hostname _tailscale_set_authkey _tailscale_set_control_url \
              _tailscale_set_logfd _tailscale_getips _tailscale_dial _tailscale_loopback \
-             _tailscale_status_json _tailscale_errmsg; do
+             _tailscale_status_json _tailscale_errmsg _tailscale_listen_packet; do
     if ! nm -g "$lib" 2>/dev/null | grep -q " ${sym}$"; then
       missing="$missing $sym"
     fi

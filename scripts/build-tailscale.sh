@@ -54,8 +54,12 @@ if [ "$(git -C "$SRC" rev-parse HEAD)" != "$PIN" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Build the three c-archives.
+# 2. Apply DRP Portal's local patches to the pinned source, then build the
+#    three c-archives.
 # ---------------------------------------------------------------------------
+echo "==> applying DRP Portal patches to libtailscale"
+python3 "$ROOT/scripts/libtailscale-patches/apply.py" "$SRC"
+
 echo "==> go mod download"
 ( cd "$SRC" && go mod download )
 

@@ -456,4 +456,17 @@ impl Node {
             Ok(inner.sd)
         }
     }
+
+    /// The raw C handle (for helper modules such as [`crate::packet`]).
+    pub fn raw_handle(&self) -> Result<ffi::Tailscale, TailscaleError> {
+        self.handle()
+    }
+
+    /// The last libtailscale error message for this node.
+    pub fn last_error(&self) -> String {
+        match self.handle() {
+            Ok(sd) => last_err(sd),
+            Err(e) => e.to_string(),
+        }
+    }
 }

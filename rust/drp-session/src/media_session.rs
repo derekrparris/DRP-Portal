@@ -43,6 +43,14 @@ pub enum MediaUdpRoute {
     Direct { peer: SocketAddr },
     /// UDP through the embedded tsnet loopback SOCKS5 proxy (UDP ASSOCIATE).
     Socks5 { loopback: Loopback, host: String },
+    /// UDP through the embedded tsnet node with the source port bound to the
+    /// media port (`tailscale_listen_packet` patch). Apple's media stack binds
+    /// connected UDP sockets to the viewer's media port, so this is the route
+    /// that works over Tailscale.
+    TailnetPacket {
+        node: drp_tailscale::Node,
+        host: String,
+    },
 }
 
 impl std::fmt::Debug for MediaUdpRoute {
@@ -54,6 +62,9 @@ impl std::fmt::Debug for MediaUdpRoute {
                 .field("host", host)
                 .field("loopback", &"<redacted>")
                 .finish(),
+            MediaUdpRoute::TailnetPacket { host, .. } => {
+                f.debug_struct("TailnetPacket").field("host", host).finish()
+            }
         }
     }
 }
@@ -64,6 +75,10 @@ enum MediaSocket {
     Socks5 {
         assoc: UdpAssociation,
         target: Target,
+    },
+    TailnetPacket {
+        sock: drp_tailscale::PacketSocket,
+        target: SocketAddr,
     },
 }
 
@@ -79,6 +94,7 @@ impl MediaSocket {
                 .await
                 .map(|_| ())
                 .map_err(|e| io::Error::other(e.to_string())),
+            MediaSocket::TailnetPacket { sock, target } => sock.send_to(*target, data).await,
         }
     }
 
@@ -90,6 +106,10 @@ impl MediaSocket {
                     .recv_from(buf)
                     .await
                     .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(n)
+            }
+            MediaSocket::TailnetPacket { sock, .. } => {
+                let (_, n) = sock.recv_from(buf).await?;
                 Ok(n)
             }
         }
@@ -301,7 +321,79 @@ async fn open_socket(
                 .map_err(|e| MediaError::Other(format!("socks5 target: {e}")))?;
             Ok(MediaSocket::Socks5 { assoc, target })
         }
+        MediaUdpRoute::TailnetPacket { node, host } => {
+            // Bind the media port on OUR node's tailnet IP inside the tsnet
+            // netstack so outbound datagrams leave from the port the Mac
+            // expects (its media sockets are connected to viewer:5900/5901).
+            let target_ip = resolve_tailnet_ip(node, host).await?;
+            let own_ip = own_tailnet_ip(node)?;
+            let network = if own_ip.is_ipv4() { "udp4" } else { "udp6" };
+            let sock = drp_tailscale::PacketSocket::bind(
+                node,
+                network,
+                &format!("{own_ip}:{}", local_port.unwrap_or(port)),
+            )
+            .map_err(|e| MediaError::Other(format!("packet socket: {e}")))?;
+            let target = SocketAddr::new(target_ip, port);
+            Ok(MediaSocket::TailnetPacket { sock, target })
+        }
     }
+}
+
+/// This node's own tailnet IPv4 address (first tailnet IP from status).
+fn own_tailnet_ip(node: &drp_tailscale::Node) -> Result<std::net::IpAddr, MediaError> {
+    let status = node
+        .status()
+        .map_err(|e| MediaError::Other(format!("tailscale status: {e}")))?;
+    for ip in &status.tailscale_ips {
+        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
+            if addr.is_ipv4() {
+                return Ok(addr);
+            }
+        }
+    }
+    for ip in &status.tailscale_ips {
+        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
+            return Ok(addr);
+        }
+    }
+    Err(MediaError::Other("tailscale node has no tailnet IP".into()))
+}
+
+/// Resolve the Mac's tailnet address: an IP literal is used as-is, a MagicDNS
+/// name is resolved by the tsnet node.
+async fn resolve_tailnet_ip(
+    node: &drp_tailscale::Node,
+    host: &str,
+) -> Result<std::net::IpAddr, MediaError> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ip);
+    }
+    // Use the node's status: peer DNSName/hostname match, or fall back to the
+    // first tailnet IP if the host equals this node's own name.
+    let status = node
+        .status()
+        .map_err(|e| MediaError::Other(format!("tailscale status: {e}")))?;
+    let want = host.trim_end_matches('.').to_lowercase();
+    for peer in &status.peers {
+        if peer.hostname.to_lowercase() == want
+            || peer.dns_name.to_lowercase() == want
+            || peer
+                .dns_name
+                .split('.')
+                .next()
+                .is_some_and(|n| n.to_lowercase() == want)
+        {
+            if let Some(ip) = peer.tailscale_ips.first() {
+                if let Ok(ip) = ip.parse::<std::net::IpAddr>() {
+                    return Ok(ip);
+                }
+            }
+        }
+    }
+    Err(MediaError::Other(format!(
+        "could not resolve tailnet host {host:?} to an IP address"
+    )))
 }
 
 fn push_event(events: &Arc<Mutex<Vec<MediaEvent>>>, ev: MediaEvent) {
