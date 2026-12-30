@@ -116,3 +116,14 @@ printed `resize: requesting 1920x1080`, `resize: server applied 1920x1080`, and
 written PPM is a valid 1920x1080 image with real desktop content. Phase 4 exit
 criteria are now all confirmed live: 133.8 fps at 3840x2160, mid-session resize
 (3840x2160 -> 1920x1080), and clipboard text to the Mac.
+
+Live tailnet media test (2026-12-29, release build, embedded tsnet node):
+`drp capture 100.81.226.118 --tailscale --adaptive-media --frames 30` →
+`video access units=30 (keyframes=1) audio frames=50 errors=0`, `media rate:
+30 video frame(s) in 463ms (64.8 fps)`.
+The first attempt failed with ICMP port-unreachable because the Mac's
+`avconferenced` binds *connected* UDP sockets `100.81.226.118:5900→<viewer>:5900`
+and `:5901→<viewer>:5901`: the viewer's UDP source port must equal the media
+port. The SOCKS5 UDP ASSOCIATE path uses gVisor's ephemeral range (≥16000), so
+the fix binds the media port inside the tsnet netstack via a `tailscale_listen_packet`
+patch to libtailscale (see `scripts/libtailscale-patches/`).
