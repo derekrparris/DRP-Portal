@@ -474,6 +474,9 @@ async fn main() -> ExitCode {
                         media = None;
                         media_started = false;
                         args.adaptive_media = false;
+                        if let Err(e) = session.fallback_to_framebuffer().await {
+                            eprintln!("framebuffer fallback: {e}");
+                        }
                     }
                 }
             }

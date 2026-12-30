@@ -122,6 +122,9 @@ enum Mode {
     /// After the first update: announce a clipboard change (0x14 cmd=2), read
     /// the client's 0x0b fetch, and send a 0x1f ClipboardSend with text.
     Clipboard,
+    /// After the first update: read the client's fallback_to_framebuffer
+    /// messages (SetEncodings without the media stream, SetPixelFormat, 0x09, 0x03).
+    Fallback,
 }
 
 /// Start a mock Apple 003.889 High Performance server.
@@ -348,6 +351,27 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
         assert_eq!(rearm1[0], 0x09, "re-arm: AutoFrameBufferUpdate");
         let rearm2 = read_record(&mut sock, &mut layer);
         assert_eq!(rearm2[0], 0x03, "re-arm: FramebufferUpdateRequest");
+
+        if let Mode::Fallback = mode {
+            // 12. fallback_to_framebuffer: SetEncodings (HP list, no 0x3f2),
+            //     SetPixelFormat, AutoFrameBufferUpdate, FBUR.
+            let enc = read_record(&mut sock, &mut layer);
+            assert_eq!(enc[0], 0x02, "fallback: SetEncodings");
+            let count = u16::from_be_bytes([enc[2], enc[3]]) as usize;
+            let first = i32::from_be_bytes([enc[4], enc[5], enc[6], enc[7]]);
+            assert_ne!(
+                first,
+                encoding::APPLE_MEDIA_ANNOUNCE,
+                "fallback SetEncodings must not prefer the media stream"
+            );
+            assert!(count > 0);
+            let pf = read_record(&mut sock, &mut layer);
+            assert_eq!(pf[0], 0x00, "fallback: SetPixelFormat");
+            let arm = read_record(&mut sock, &mut layer);
+            assert_eq!(arm[0], 0x09, "fallback: AutoFrameBufferUpdate");
+            let req = read_record(&mut sock, &mut layer);
+            assert_eq!(req[0], 0x03, "fallback: FramebufferUpdateRequest");
+        }
 
         if let Mode::Resize = mode {
             // 12. The client first narrows the armed/polled region to 1x1
@@ -796,6 +820,54 @@ async fn clipboard_change_triggers_fetch_and_decodes_clipboard_send() {
         }
     }
     assert_eq!(clipboard.as_deref(), Some("hello from the Mac"));
+
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = srv.handle.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_to_framebuffer_reprefers_rfb_encodings() {
+    let srv = spawn_hp_server_with(Mode::Fallback);
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        credentials: Credentials {
+            username: "derek".into(),
+            password: "hunter2".into(),
+        },
+        auth_preference: AuthPreference::Account,
+        transport: TransportKind::Tcp,
+        high_performance: true,
+        adaptive_media: true,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    assert!(session.is_high_performance());
+    // Wait for the first frame (mock sends it after the encrypted preface).
+    let mut got_frame = false;
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        if session
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Frame))
+        {
+            got_frame = true;
+            break;
+        }
+    }
+    assert!(got_frame);
+
+    // Now ask to fall back to the TCP framebuffer.
+    session
+        .fallback_to_framebuffer()
+        .await
+        .expect("fallback_to_framebuffer");
 
     let _ = session.disconnect().await;
     tokio::time::sleep(Duration::from_millis(100)).await;

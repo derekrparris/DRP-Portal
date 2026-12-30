@@ -1436,6 +1436,35 @@ impl Session {
             .await
     }
 
+    /// Drop the media stream and go back to the High Performance TCP
+    /// framebuffer: re-send `SetEncodings` without the media stream first, then
+    /// re-arm the sender for the whole framebuffer. Used when UDP media stalls
+    /// or is blocked.
+    pub async fn fallback_to_framebuffer(&mut self) -> Result<(), SessionError> {
+        if !self.high_performance {
+            return Err(SessionError::Protocol(
+                "framebuffer fallback requires Apple High Performance mode".into(),
+            ));
+        }
+        let encodings = apple::high_performance_encodings();
+        self.write_all(&messages::set_encodings(&encodings)).await?;
+        let w = self.framebuffer.width() as u16;
+        let h = self.framebuffer.height() as u16;
+        self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
+            .await?;
+        self.write_all(&apple::auto_framebuffer_update(
+            self.push_interval_us,
+            0,
+            0,
+            w,
+            h,
+        ))
+        .await?;
+        self.write_all(&messages::framebuffer_update_request(false, 0, 0, w, h))
+            .await?;
+        Ok(())
+    }
+
     pub async fn disconnect(mut self) -> Result<(), SessionError> {
         self.state = SessionState::Closed;
         let _ = self.conn.writer.shutdown().await;

@@ -500,12 +500,13 @@ async fn run_session(
                         listener.on_event(SessionEventFfi::Error { message })
                     }
                     drp_session::media_session::MediaEvent::Stalled(message) => {
-                        // UDP media did not arrive: drop the media session so the
-                        // framebuffer path (High Performance TCP) continues.
+                        // UDP media did not arrive: drop the media session and ask
+                        // the Mac for the High Performance TCP framebuffer again.
                         listener.on_event(SessionEventFfi::Error {
                             message: format!("media stalled: {message}"),
                         });
                         media = None;
+                        let _ = session.fallback_to_framebuffer().await;
                     }
                 }
             }
