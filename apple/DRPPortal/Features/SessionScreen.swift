@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import SwiftUI
+import UIKit
 
 /// A live session to one Mac: connect, render, send input.
 struct SessionScreen: View {
@@ -8,6 +9,7 @@ struct SessionScreen: View {
     @State private var password = ""
     @State private var needsPassword = false
     @State private var didStart = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -20,6 +22,7 @@ struct SessionScreen: View {
                 MetalCanvasView(model: model)
                     .ignoresSafeArea()
                     .overlay { RemoteInputView(model: model).ignoresSafeArea() }
+                    .overlay { HardwareKeyboardView(model: model).ignoresSafeArea() }
                     .overlay(alignment: .bottom) { toolbar }
             case .failed(let message):
                 VStack(spacing: 12) {
@@ -55,22 +58,30 @@ struct SessionScreen: View {
                 connect()
             }
         }
+        // The remote screen is the content: never let the device sleep on it.
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        // iOS suspends the process in the background, so the TCP session is
+        // dead on return. Tear it down explicitly and reconnect on foreground
+        // rather than waiting for a half-open socket to time out.
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                model.suspendForBackground()
+            case .active:
+                if model.needsReconnect { connect() }
+            default:
+                break
+            }
+        }
     }
 
     private var toolbar: some View {
         HStack(spacing: 16) {
-            Button {
-                model.sendKey(down: true, keysym: 0xffe3) // Control
-                model.sendKey(down: false, keysym: 0xffe3)
-            } label: { Image(systemName: "control") }
-            Button {
-                model.sendKey(down: true, keysym: 0xffe9) // Alt
-                model.sendKey(down: false, keysym: 0xffe9)
-            } label: { Image(systemName: "option") }
-            Button {
-                model.sendKey(down: true, keysym: 0xffe7) // Meta
-                model.sendKey(down: false, keysym: 0xffe7)
-            } label: { Image(systemName: "command") }
+            stickyModifier("control", keysym: Keysym.controlLeft, label: "Control")
+            stickyModifier("option", keysym: Keysym.altLeft, label: "Option")
+            stickyModifier("command", keysym: Keysym.metaLeft, label: "Command")
+            stickyModifier("shift", keysym: Keysym.shiftLeft, label: "Shift")
             Spacer()
             Button {
                 model.requestRefresh()
@@ -83,6 +94,20 @@ struct SessionScreen: View {
         .padding(.vertical, 12)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.bottom, 24)
+    }
+
+    /// A latched modifier: tap to hold it down on the Mac, tap again to let
+    /// it up. It also releases itself after the next key press.
+    private func stickyModifier(_ systemName: String, keysym: UInt32, label: String) -> some View {
+        let latched = model.stickyModifiers.contains(keysym)
+        return Button {
+            model.toggleStickyModifier(keysym)
+        } label: {
+            Image(systemName: systemName)
+                .foregroundStyle(latched ? Color.accentColor : Color.primary)
+        }
+        .accessibilityLabel(label)
+        .accessibilityValue(latched ? "held" : "released")
     }
 
     private func connect() {

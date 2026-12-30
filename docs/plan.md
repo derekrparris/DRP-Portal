@@ -243,6 +243,16 @@ DRP-Portal/
 - Trackpad gestures (pinch/rotate/Look Up as Apple gesture events), hardware-keyboard remap, external display, accessibility, localization, App Store assets, privacy manifest, export compliance, TestFlight, open-source release.
 - Stretch: `0x3f3` MVS codec.
 
+**Done (2026-12-30):** hardware keyboard — USB-HID → X11 keysym table
+(`Keysym.swift`, checked against the SDK's `UIKeyConstants.h` and
+`keysymdef.h`), `pressesBegan`/`pressesEnded` capture as first responder,
+`UIKeyCommand` + `wantsPriorityOverSystemBehavior` for the system-reserved
+chords, sticky modifier bar (⌃/⌥/⌘/⇧ latch until the next key), idle timer
+disabled during a session, background teardown + foreground reconnect, app
+`PrivacyInfo.xcprivacy`, and a `DRPPortalTests` unit-test target wired into CI.
+**Remaining:** trackpad gestures, external display, localization, App Store
+assets, export-compliance review, TestFlight.
+
 ## 8. Testing & CI
 
 - **Rust:** unit tests per module; golden session replays from `drp-cli record` (sanitized); neatvnc/TigerVNC Docker integration; `cargo-deny` license gate; `cargo llvm-cov` coverage target on `drp-protocol`.

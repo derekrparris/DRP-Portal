@@ -23,6 +23,7 @@ References are cited by link for protocol facts only.
 | 2026-12-29 | [RFC 3711 (SRTP)](https://www.rfc-editor.org/rfc/rfc3711) | IETF | SRTP/SRTCP key derivation (Appendix B.3) and AES-CM keystream (Appendix B.2) test vectors; ROC per SSRC | No — spec, vectors reproduced |
 | 2026-12-29 | [RFC 7798 (HEVC over RTP)](https://www.rfc-editor.org/rfc/rfc7798) + Apple's DONL variant (zdesk docs) | IETF | Single NAL / Aggregation Packet / Fragmentation Unit framing; Apple's DONL placement for the four-strip stream | No — spec |
 | 2026-12-29 | [zdesk `src/vnc_apple_media.rs`](https://github.com/andrewtheguy/zdesk/blob/main/src/vnc_apple_media.rs) | MIT | `0x1c` MediaStreamOptions offer layout (version 3, flags, UUID, SRTP keys, AVConference bplist/protobuf audio+video offers), `0x3f2` media reply messages 1/2/3, SRTP session-key labels, RTCP helpers, AAC-ELD config | No — protocol facts only |
+| 2026-12-30 | [X11 `keysymdef.h`](https://gitlab.freedesktop.org/xorg/proto/xorgproto/-/blob/master/include/X11/keysymdef.h) | MIT (X11) | X11 keysym constants for the hardware-keyboard HID → keysym table (`Keysym.swift`); values checked against the installed header | No — constants only |
 
 ## Rules
 

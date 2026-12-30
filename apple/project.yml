@@ -30,6 +30,10 @@ targets:
       - package: DRPFFI
     sources:
       - path: DRPPortal
+        excludes:
+          - "Resources/PrivacyInfo.xcprivacy"
+      - path: DRPPortal/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.drp.portal
@@ -43,5 +47,22 @@ targets:
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
     scheme:
-      testTargets: []
+      testTargets:
+        - DRPPortalTests
       gatherCoverageData: false
+
+  DRPPortalTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: DRPPortalTests
+    dependencies:
+      - target: DRPPortal
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.drp.portal.tests
+        GENERATE_INFOPLIST_FILE: YES
+        # The app's PRODUCT_NAME is "DRP Portal" (with a space), so the
+        # auto-derived TEST_HOST path does not match; name it explicitly.
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DRP Portal.app/DRP Portal"
+        BUNDLE_LOADER: "$(TEST_HOST)"

@@ -46,6 +46,14 @@ final class PortalSessionModel {
     private(set) var videoAccessUnits = 0
     private(set) var audioFrames = 0
 
+    /// True when the session was torn down for backgrounding and should be
+    /// re-established when the app returns to the foreground.
+    private(set) var needsReconnect = false
+
+    /// Sticky modifiers: keysyms the toolbar has latched down on the Mac.
+    /// A tap toggles one; the next key press releases it (see `sendKey`).
+    private(set) var stickyModifiers: Set<UInt32> = []
+
     private var session: PortalSession?
     private var listener: Listener?
 
@@ -97,17 +105,58 @@ final class PortalSessionModel {
     }
 
     func disconnect() {
+        releaseStickyModifiers()
         session?.disconnect()
         session = nil
         listener = nil
         videoDecoder.invalidate()
         audioDecoder.invalidate()
         audioPlayer.stop()
+        needsReconnect = false
         phase = .closed
+    }
+
+    /// Tear the session down before iOS suspends the process. The socket is
+    /// dead on return, so reconnecting on foreground is faster and cleaner
+    /// than waiting for a half-open connection to time out.
+    func suspendForBackground() {
+        guard phase == .streaming || phase == .connecting else { return }
+        releaseStickyModifiers()
+        session?.disconnect()
+        session = nil
+        listener = nil
+        videoDecoder.invalidate()
+        audioDecoder.invalidate()
+        audioPlayer.stop()
+        pendingTiles.removeAll()
+        pendingVideoFrame = nil
+        needsReconnect = true
+        phase = .idle
     }
 
     func sendKey(down: Bool, keysym: UInt32) {
         session?.keyEvent(down: down, keysym: keysym)
+    }
+
+    /// Latch a modifier down (or release it) from the toolbar. A latched
+    /// modifier stays down on the Mac until it is tapped again or a key is
+    /// typed, which is what makes ⌃/⌥/⌘ usable on a touch screen.
+    func toggleStickyModifier(_ keysym: UInt32) {
+        if stickyModifiers.contains(keysym) {
+            stickyModifiers.remove(keysym)
+            session?.keyEvent(down: false, keysym: keysym)
+        } else {
+            stickyModifiers.insert(keysym)
+            session?.keyEvent(down: true, keysym: keysym)
+        }
+    }
+
+    /// Release every latched modifier (after a key press, or on teardown).
+    func releaseStickyModifiers() {
+        for keysym in stickyModifiers {
+            session?.keyEvent(down: false, keysym: keysym)
+        }
+        stickyModifiers.removeAll()
     }
 
     func sendPointer(buttons: UInt8, x: UInt16, y: UInt16) {

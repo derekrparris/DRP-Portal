@@ -76,3 +76,9 @@ jobs:
           xcodebuild -project DRPPortal.xcodeproj -scheme DRPPortal \
             -destination 'generic/platform=iOS Simulator' \
             -configuration Debug build CODE_SIGNING_ALLOWED=NO
+      - name: Run unit tests
+        working-directory: apple
+        run: |
+          xcodebuild test -project DRPPortal.xcodeproj -scheme DRPPortal \
+            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            CODE_SIGNING_ALLOWED=NO

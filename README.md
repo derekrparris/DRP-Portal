@@ -5,7 +5,7 @@ remote desktop client for macOS Screen Sharing, with Tailscale built in.
 
 ## Status
 
-**Phase 5 — Adaptive media (HEVC/SRTP/UDP + audio).** The Rust core
+**Phase 6 — Polish & release.** The Rust core
 speaks RFB 3.3/3.7/3.8 and Apple `RFB 003.889` with VNC-DES, Apple DH (type 30)
 and Apple RSA-SRP (type 33) authentication, activates the AES-128-CBC record
 layer from the `0x44f` rekey, decodes standard and Apple encodings
@@ -19,7 +19,10 @@ add-host flow, a Metal framebuffer + cursor renderer, and touch input
 `0x1c` MediaStreamOptions offer, RFC 3711 SRTP (AES-256-CM + HMAC-SHA1-80),
 HEVC over RTP (Apple's DONL variant) and AAC-ELD depacketization, a UDP media
 session (direct or through tsnet's SOCKS5 UDP ASSOCIATE), and Swift
-VideoToolbox/AudioToolbox decoders. See [`docs/plan.md`](docs/plan.md).
+VideoToolbox/AudioToolbox decoders. Phase 6 adds hardware-keyboard input
+(USB-HID → X11 keysym table, `pressesBegan`/`UIKeyCommand` capture, sticky
+modifier bar), background teardown with foreground reconnect, and the app's
+privacy manifest. See [`docs/plan.md`](docs/plan.md).
 
 ## What it will do
 
