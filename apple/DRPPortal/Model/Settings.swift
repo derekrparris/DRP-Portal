@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+import Foundation
+import Observation
+
+/// User preferences that affect input and diagnostics.
+///
+/// Backed by `UserDefaults` (no secrets live here — passwords are in the
+/// Keychain and the Tailscale node identity is in its own state directory).
+@MainActor
+@Observable
+final class Settings {
+    static let shared = Settings()
+
+    private enum Key {
+        static let naturalScrolling = "settings.naturalScrolling"
+    }
+
+    private let defaults: UserDefaults
+
+    /// Two-finger drag scrolls the content the way the fingers move (the
+    /// default, matching iOS) or the opposite way (matching a mouse wheel).
+    var naturalScrolling: Bool {
+        didSet { defaults.set(naturalScrolling, forKey: Key.naturalScrolling) }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        // `bool(forKey:)` is false for an absent key, so default to true when
+        // the user has never chosen.
+        if defaults.object(forKey: Key.naturalScrolling) == nil {
+            self.naturalScrolling = true
+        } else {
+            self.naturalScrolling = defaults.bool(forKey: Key.naturalScrolling)
+        }
+    }
+}

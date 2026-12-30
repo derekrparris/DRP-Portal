@@ -119,9 +119,13 @@ struct RemoteInputView: UIViewRepresentable {
                 let dx = t.x - lastScroll.x
                 let dy = t.y - lastScroll.y
                 lastScroll = t
-                // One wheel notch per ~12 points of travel.
-                let stepsY = Int(dy / 12)
-                let stepsX = Int(dx / 12)
+                // One wheel notch per ~12 points of travel. Natural scrolling
+                // (the default) moves the content with the fingers, so a
+                // downward drag scrolls the Mac's content down — the wheel
+                // button is the opposite of the drag direction.
+                let natural = Settings.shared.naturalScrolling
+                let stepsY = Int(dy / 12) * (natural ? 1 : -1)
+                let stepsX = Int(dx / 12) * (natural ? 1 : -1)
                 for _ in 0..<abs(stepsY) {
                     let button: UInt8 = stepsY > 0 ? 16 : 8 // wheel down / up
                     model.sendPointer(buttons: button, x: x, y: y)

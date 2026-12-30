@@ -8,6 +8,7 @@ struct HostsView: View {
     @Query(sort: \Host.lastConnectedAt, order: .reverse) private var hosts: [Host]
     @State private var showingAdd = false
     @State private var showingTailscale = false
+    @State private var showingSettings = false
     @State private var editingHost: Host?
     @State private var tailscale = TailscaleModel.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -51,12 +52,22 @@ struct HostsView: View {
                         Label("Add Mac", systemImage: "plus")
                     }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showingSettings = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                }
             }
             .sheet(isPresented: $showingAdd) {
                 AddHostSheet()
             }
             .sheet(isPresented: $showingTailscale) {
                 TailscaleSheet(model: tailscale)
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView()
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
