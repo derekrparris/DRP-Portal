@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Adaptive media session: the UDP legs that carry HEVC video and AAC-ELD
+//! audio for Apple High Performance mode.
+//!
+//! Each leg is an SRTP flow (AES-256-CM + HMAC-SHA1-80) carrying:
+//! - video: RTP payload type 100 (HEVC, Apple's RFC 7798 variant with DONL,
+//!   four horizontal strips on four consecutive SSRCs) + rtcp-muxed SRTCP;
+//! - audio: RTP payload type 101 (AAC-ELD, 48 kHz stereo, 480 samples/packet)
+//!   + rtcp-muxed SRTCP.
+//!
+//! The receiver authenticates and decrypts each datagram with the key the
+//! `0x1c` offer named for the server→viewer direction (`key2`), depacketizes
+//! HEVC into complete access units (or emits AAC-ELD frames as they come), and
+//! sends RTCP receiver reports and PLIs back on the viewer→server key (`key1`).
+//!
+//! Datagrams go either straight over UDP (`MediaUdpRoute::Direct`) or through
+//! the tsnet loopback SOCKS5 proxy's UDP ASSOCIATE (`MediaUdpRoute::Socks5`).
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use drp_protocol::media::{HevcDepacketizer, PAYLOAD_AAC_ELD, PAYLOAD_HEVC, PushResult, has_irap};
+use drp_protocol::media_options::KeyPair;
+use drp_protocol::srtp::{
+    RtpHeader, SrtcpReceiver, SrtcpSender, SrtpError, SrtpReceiver, rtcp_pli, rtcp_receiver_report,
+};
+use drp_tailscale::Loopback;
+use drp_tailscale::socks5::{Target, UdpAssociation};
+use tokio::net::UdpSocket;
+
+/// Largest UDP payload we read (UDP max is 65507).
+const MAX_DATAGRAM: usize = 65536;
+
+/// How to reach the Mac's UDP media ports.
+#[derive(Clone)]
+pub enum MediaUdpRoute {
+    /// Direct UDP to `peer` (the host's resolved address).
+    Direct { peer: SocketAddr },
+    /// UDP through the embedded tsnet loopback SOCKS5 proxy (UDP ASSOCIATE).
+    Socks5 { loopback: Loopback, host: String },
+}
+
+impl std::fmt::Debug for MediaUdpRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MediaUdpRoute::Direct { peer } => f.debug_struct("Direct").field("peer", peer).finish(),
+            MediaUdpRoute::Socks5 { host, .. } => f
+                .debug_struct("Socks5")
+                .field("host", host)
+                .field("loopback", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// A datagram socket for one media leg.
+enum MediaSocket {
+    Udp(UdpSocket),
+    Socks5 {
+        assoc: UdpAssociation,
+        target: Target,
+    },
+}
+
+impl MediaSocket {
+    async fn send(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            MediaSocket::Udp(sock) => {
+                sock.send(data).await?;
+                Ok(())
+            }
+            MediaSocket::Socks5 { assoc, target } => assoc
+                .send_to(target, data)
+                .await
+                .map(|_| ())
+                .map_err(|e| io::Error::other(e.to_string())),
+        }
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            MediaSocket::Udp(sock) => sock.recv(buf).await,
+            MediaSocket::Socks5 { assoc, .. } => {
+                let (_, n) = assoc
+                    .recv_from(buf)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// Errors from starting the media session.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaError {
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    #[error("socks5: {0}")]
+    Socks5(#[from] drp_tailscale::socks5::Socks5Error),
+    #[error("media: {0}")]
+    Other(String),
+}
+
+/// Events produced by the media receivers.
+#[derive(Debug, Clone)]
+pub enum MediaEvent {
+    /// One complete HEVC access unit (NAL units in decoding order).
+    VideoAccessUnit {
+        nals: Vec<Vec<u8>>,
+        timestamp: u32,
+        ssrc: u32,
+        don: Option<u16>,
+        /// True when the access unit contains an IRAP (IDR) picture.
+        irap: bool,
+    },
+    /// One AAC-ELD access unit (480 samples, 48 kHz stereo), as received.
+    AudioFrame {
+        data: Vec<u8>,
+        timestamp: u32,
+        ssrc: u32,
+    },
+    /// A media-leg error (SRTP failure, socket error).
+    Error(String),
+}
+
+/// Configuration for the media receivers.
+#[derive(Clone)]
+pub struct MediaSessionConfig {
+    /// UDP port for audio (message 1's audio port, usually 5900).
+    pub audio_port: u16,
+    /// UDP port for video (message 1's video port, usually 5901).
+    pub video_port: u16,
+    /// Local UDP port to bind for audio. `None` = the same number as
+    /// `audio_port` (what the Mac sends to). Tests on one host override it.
+    pub audio_local_port: Option<u16>,
+    /// Local UDP port to bind for video. `None` = `video_port`.
+    pub video_local_port: Option<u16>,
+    /// Audio master keys `(viewer→server, server→viewer)`.
+    pub audio_keys: KeyPair,
+    /// Video master keys `(viewer→server, server→viewer)` for the first video leg.
+    pub video_keys: KeyPair,
+    /// How to reach the Mac's UDP ports.
+    pub route: MediaUdpRoute,
+}
+
+/// Handle to the running media receivers.
+pub struct MediaSession {
+    events: Arc<Mutex<Vec<MediaEvent>>>,
+    shutdown: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MediaSession {
+    /// Bind the UDP legs and start the receive loops.
+    pub async fn start(config: MediaSessionConfig) -> Result<Self, MediaError> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let audio_socket =
+            open_socket(&config.route, config.audio_port, config.audio_local_port).await?;
+        let video_socket =
+            open_socket(&config.route, config.video_port, config.video_local_port).await?;
+
+        let mut tasks = Vec::new();
+
+        // Audio receive loop.
+        {
+            let events = Arc::clone(&events);
+            let shutdown = Arc::clone(&shutdown);
+            let srtp = SrtpReceiver::new(&config.audio_keys.1);
+            let rtcp = SrtcpReceiver::new(&config.audio_keys.1);
+            tasks.push(tokio::spawn(async move {
+                audio_loop(audio_socket, srtp, rtcp, events, shutdown).await;
+            }));
+        }
+
+        // Video receive loop.
+        {
+            let events = Arc::clone(&events);
+            let shutdown = Arc::clone(&shutdown);
+            let srtp = SrtpReceiver::new(&config.video_keys.1);
+            let rtcp = SrtcpReceiver::new(&config.video_keys.1);
+            let sender = Arc::new(tokio::sync::Mutex::new(SrtcpSender::new(
+                &config.video_keys.0,
+            )));
+            tasks.push(tokio::spawn(async move {
+                video_loop(video_socket, srtp, rtcp, sender, events, shutdown).await;
+            }));
+        }
+
+        Ok(Self {
+            events,
+            shutdown,
+            tasks,
+        })
+    }
+
+    /// Drain queued media events.
+    pub fn drain_events(&self) -> Vec<MediaEvent> {
+        self.events
+            .lock()
+            .map(|mut e| std::mem::take(&mut *e))
+            .unwrap_or_default()
+    }
+
+    /// Stop the receive loops.
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Open one media socket: a connected UDP socket bound to the port the Mac
+/// named (direct), or a SOCKS5 UDP association (tailnet).
+///
+/// The Mac sends to the same port numbers on the viewer's address, so the
+/// direct socket binds `0.0.0.0:<port>` with `SO_REUSEADDR`/`SO_REUSEPORT`
+/// (another session on this host can share the port; the connected peer
+/// demultiplexes) and connects to `peer:<port>`.
+async fn open_socket(
+    route: &MediaUdpRoute,
+    port: u16,
+    local_port: Option<u16>,
+) -> Result<MediaSocket, MediaError> {
+    match route {
+        MediaUdpRoute::Direct { peer } => {
+            let bind_ip: std::net::IpAddr = if peer.is_ipv4() {
+                std::net::Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                std::net::Ipv6Addr::UNSPECIFIED.into()
+            };
+            let at = SocketAddr::new(bind_ip, local_port.unwrap_or(port));
+            let to = SocketAddr::new(peer.ip(), port);
+            let socket = socket2::Socket::new(
+                socket2::Domain::for_address(at),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            socket.set_reuse_address(true)?;
+            #[cfg(unix)]
+            socket.set_reuse_port(true)?;
+            socket.bind(&at.into())?;
+            socket.connect(&to.into())?;
+            socket.set_nonblocking(true)?;
+            let sock = UdpSocket::from_std(socket.into())?;
+            Ok(MediaSocket::Udp(sock))
+        }
+        MediaUdpRoute::Socks5 { loopback, host } => {
+            let assoc = UdpAssociation::open(loopback).await?;
+            let target = Target::parse(host, port)
+                .map_err(|e| MediaError::Other(format!("socks5 target: {e}")))?;
+            Ok(MediaSocket::Socks5 { assoc, target })
+        }
+    }
+}
+
+fn push_event(events: &Arc<Mutex<Vec<MediaEvent>>>, ev: MediaEvent) {
+    if let Ok(mut q) = events.lock() {
+        // Bound the queue so a stalled consumer cannot grow memory without limit.
+        if q.len() > 1024 {
+            q.remove(0);
+        }
+        q.push(ev);
+    }
+}
+
+async fn audio_loop(
+    socket: MediaSocket,
+    mut srtp: SrtpReceiver,
+    mut rtcp: SrtcpReceiver,
+    events: Arc<Mutex<Vec<MediaEvent>>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    while !shutdown.load(Ordering::SeqCst) {
+        let n = match socket.recv(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                if !shutdown.load(Ordering::SeqCst) {
+                    push_event(&events, MediaEvent::Error(format!("audio recv: {e}")));
+                }
+                break;
+            }
+        };
+        if n < 2 {
+            continue;
+        }
+        if (200..=207).contains(&buf[1]) {
+            // SRTCP report from the Mac: authenticate for liveness only.
+            let _ = rtcp.authenticate(&buf[..n]);
+            continue;
+        }
+        let data = &mut buf[..n];
+        match srtp.unprotect(data) {
+            Ok(header) => {
+                if header.payload_type != PAYLOAD_AAC_ELD {
+                    continue;
+                }
+                let payload = &data[header.payload.0..header.payload.1];
+                if !payload.is_empty() {
+                    push_event(
+                        &events,
+                        MediaEvent::AudioFrame {
+                            data: payload.to_vec(),
+                            timestamp: header.timestamp,
+                            ssrc: header.ssrc,
+                        },
+                    );
+                }
+            }
+            Err(SrtpError::Rtcp) | Err(SrtpError::Stale) => {}
+            Err(e) => {
+                push_event(&events, MediaEvent::Error(format!("audio srtp: {e}")));
+            }
+        }
+    }
+}
+
+async fn video_loop(
+    socket: MediaSocket,
+    mut srtp: SrtpReceiver,
+    mut rtcp: SrtcpReceiver,
+    sender: Arc<tokio::sync::Mutex<SrtcpSender>>,
+    events: Arc<Mutex<Vec<MediaEvent>>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut depacketizer = HevcDepacketizer::new();
+    let media_ssrc = Arc::new(AtomicU32::new(0));
+    let mut last_report = tokio::time::Instant::now();
+    let viewer_ssrc = 0x4452_5031u32; // "DRP1" — our RTCP sender SSRC
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let n = match socket.recv(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                if !shutdown.load(Ordering::SeqCst) {
+                    push_event(&events, MediaEvent::Error(format!("video recv: {e}")));
+                }
+                break;
+            }
+        };
+        if n < 2 {
+            continue;
+        }
+        if (200..=207).contains(&buf[1]) {
+            let _ = rtcp.authenticate(&buf[..n]);
+            continue;
+        }
+        let data = &mut buf[..n];
+        match srtp.unprotect(data) {
+            Ok(header) => {
+                if header.payload_type != PAYLOAD_HEVC {
+                    continue;
+                }
+                if media_ssrc.load(Ordering::Relaxed) == 0 {
+                    media_ssrc.store(header.ssrc, Ordering::Relaxed);
+                }
+                let payload = &data[header.payload.0..header.payload.1];
+                match depacketizer.push(&header, payload) {
+                    PushResult::Unit(nals) => {
+                        let irap = has_irap(&nals);
+                        push_event(
+                            &events,
+                            MediaEvent::VideoAccessUnit {
+                                nals,
+                                timestamp: header.timestamp,
+                                ssrc: header.ssrc,
+                                don: depacketizer.don,
+                                irap,
+                            },
+                        );
+                    }
+                    PushResult::Lost => {
+                        // Ask the Mac for a keyframe (PLI) so the decoder can resync.
+                        let pli = rtcp_pli(viewer_ssrc, media_ssrc.load(Ordering::Relaxed));
+                        let protected = sender.lock().await.protect(&pli);
+                        let _ = socket.send(&protected).await;
+                    }
+                    PushResult::Pending | PushResult::Ignored => {}
+                }
+            }
+            Err(SrtpError::Rtcp) | Err(SrtpError::Stale) => {}
+            Err(e) => {
+                push_event(&events, MediaEvent::Error(format!("video srtp: {e}")));
+            }
+        }
+
+        // A receiver report once a second keeps the leg alive.
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            last_report = tokio::time::Instant::now();
+            let rr = rtcp_receiver_report(viewer_ssrc);
+            let protected = sender.lock().await.protect(&rr);
+            let _ = socket.send(&protected).await;
+        }
+    }
+}
+
+/// Helper: whether a header's payload type is HEVC.
+pub fn is_hevc(header: &RtpHeader) -> bool {
+    header.payload_type == PAYLOAD_HEVC
+}

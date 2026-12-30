@@ -71,6 +71,10 @@ pub struct ConnectOptions {
     /// `0x44f` rekey / AES-128-CBC record layer) when the server offers it.
     /// Ignored on non-Apple servers.
     pub high_performance: bool,
+    /// In High Performance mode, also advertise the Adaptive media stream
+    /// (`0x3f2`) first so the Mac offers HEVC/AAC-ELD over UDP. The
+    /// framebuffer still works for cursor shapes and layouts.
+    pub adaptive_media: bool,
 }
 
 impl Default for ConnectOptions {
@@ -92,6 +96,7 @@ impl Default for ConnectOptions {
                 encoding::CURSOR,
             ],
             high_performance: false,
+            adaptive_media: false,
         }
     }
 }
@@ -164,6 +169,33 @@ enum RectOutcome {
     LastRect,
 }
 
+/// The SRTP master keys and viewer SSRCs of a media offer (for starting the
+/// UDP receivers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaKeys {
+    pub audio_keys: drp_protocol::media_options::KeyPair,
+    pub video_keys: drp_protocol::media_options::KeyPair,
+    pub viewer_audio_ssrc: u32,
+    pub viewer_video_ssrc: u32,
+}
+
+/// Ports the Mac named for its media stream (message 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaPorts {
+    pub audio: u16,
+    pub video: u16,
+    pub video2: Option<u16>,
+}
+
+/// The media negotiation state held by the session.
+struct MediaSessionState {
+    offer: drp_protocol::media_options::MediaOffer,
+    /// Backing sizes of the displays, one per video leg.
+    sizes: Vec<(u16, u16)>,
+    /// Whether an offer has been sent and not yet answered.
+    offer_out: bool,
+}
+
 /// A connected RFB session.
 pub struct Session {
     conn: Connection,
@@ -196,6 +228,14 @@ pub struct Session {
     pub device_info: Option<DeviceInfo>,
     /// `0x3f2` media stream announcement (last received).
     pub media_announce: Option<MediaStreamAnnounce>,
+    /// Last media-stream reply parsed from a 1010 (`0x3f2`) rectangle.
+    pub media_reply: Option<drp_protocol::media_options::MediaReply>,
+    /// Ports named by media-stream message 1 (audio, video1, video2).
+    pub media_ports: Option<MediaPorts>,
+    /// True when a media-stream answer (message 2) was received.
+    pub media_answered: bool,
+    /// Media offer in flight, set by `start_media`.
+    media_offer: Option<MediaSessionState>,
     /// True once the Apple High Performance record layer is active.
     high_performance: bool,
     /// Current record-layer content key (also the key for `0x10` encrypted
@@ -239,6 +279,10 @@ impl Session {
             display_layout: None,
             device_info: None,
             media_announce: None,
+            media_reply: None,
+            media_ports: None,
+            media_answered: false,
+            media_offer: None,
             high_performance: false,
             content_key: None,
             push_interval_us: apple::PUSH_INTERVAL_STANDARD_US,
@@ -462,7 +506,11 @@ impl Session {
             let display = DisplayDescriptor::static_display(width as u32, height as u32, 60.0);
             self.write_all(&apple::set_display_configuration(&[display]))
                 .await?;
-            let hp_encodings = apple::high_performance_encodings();
+            let hp_encodings = if options.adaptive_media {
+                apple::media_encodings()
+            } else {
+                apple::high_performance_encodings()
+            };
             self.write_all(&messages::set_encodings(&hp_encodings))
                 .await?;
             self.write_all(&messages::set_pixel_format(&PixelFormat::BGRA8888))
@@ -1079,10 +1127,14 @@ impl Session {
                 Ok(RectOutcome::Metadata)
             }
             encoding::APPLE_MEDIA_ANNOUNCE => {
+                // 0x3f2 (1010): media-stream reply. The rectangle body is a
+                // u16 length followed by message 1 (ports), 2 (answer) or
+                // 3 (error).
                 let len = self.read_u16().await? as usize;
                 let body = self.read_exact(len).await?;
-                let announce = MediaStreamAnnounce::parse(&with_u16_prefix(len as u16, &body))?;
-                self.media_announce = Some(announce);
+                let reply = drp_protocol::media_options::parse_media_reply(&body)
+                    .map_err(SessionError::Protocol)?;
+                self.handle_media_reply(reply).await?;
                 Ok(RectOutcome::Metadata)
             }
             encoding::APPLE_CURSOR_POS => Ok(RectOutcome::Metadata),
@@ -1136,6 +1188,154 @@ impl Session {
         self.apple_cursors.insert(cursor.cache_id, cached);
         self.cursor = Some(image.clone());
         self.events.push(SessionEvent::Cursor(image));
+        Ok(())
+    }
+
+    // ── Adaptive media (Phase 5) ──────────────────────────────────────────
+
+    /// Prepare an Adaptive media offer for High Performance mode.
+    ///
+    /// The offer (`0x1c`) is sent when the Mac announces its media stream
+    /// (`0x3f2` message 1, which names the UDP ports). `sizes` is the backing
+    /// pixel size of each display (one video leg per display).
+    ///
+    /// The session must already be in High Performance mode (record layer
+    /// active). Returns an error otherwise.
+    pub async fn start_media(&mut self, sizes: Vec<(u16, u16)>) -> Result<(), SessionError> {
+        if !self.high_performance {
+            return Err(SessionError::Protocol(
+                "adaptive media requires Apple High Performance mode".into(),
+            ));
+        }
+        let sizes = if sizes.is_empty() {
+            vec![(
+                self.framebuffer.width() as u16,
+                self.framebuffer.height() as u16,
+            )]
+        } else {
+            sizes
+        };
+        let mut uuid = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut uuid);
+        let key = || {
+            let mut k = [0u8; 46];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut k);
+            k
+        };
+        let videos = sizes
+            .iter()
+            .map(|_| {
+                let ssrc = rand::RngCore::next_u32(&mut rand::rngs::OsRng);
+                (ssrc, (key(), key()))
+            })
+            .collect::<Vec<_>>();
+        let offer = drp_protocol::media_options::MediaOffer {
+            session_uuid: uuid,
+            audio_ssrc: rand::RngCore::next_u32(&mut rand::rngs::OsRng),
+            audio_keys: (key(), key()),
+            videos,
+            strips: true,
+            codec: drp_protocol::media_options::VideoCodec::Hevc,
+            flags: drp_protocol::media_options::FLAGS,
+        };
+        self.media_offer = Some(MediaSessionState {
+            offer,
+            sizes,
+            offer_out: false,
+        });
+        // If the Mac already named its ports, send the offer now.
+        if self.media_ports.is_some() {
+            self.send_media_offer().await?;
+        }
+        Ok(())
+    }
+
+    /// The peer address of the control connection (for direct UDP media legs).
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.conn.peer
+    }
+
+    /// The media UDP route matching this session's transport: direct UDP to the
+    /// peer for a TCP connection, or the tsnet loopback SOCKS5 proxy for a
+    /// tailnet connection.
+    pub fn media_route(&self, host: &str) -> Option<crate::media_session::MediaUdpRoute> {
+        if let Some(peer) = self.conn.peer {
+            Some(crate::media_session::MediaUdpRoute::Direct { peer })
+        } else {
+            let loopback = transport::tailscale_loopback()?;
+            Some(crate::media_session::MediaUdpRoute::Socks5 {
+                loopback,
+                host: host.to_string(),
+            })
+        }
+    }
+
+    /// The current media offer's key pairs, if `start_media` was called.
+    pub fn media_keys(&self) -> Option<MediaKeys> {
+        let st = self.media_offer.as_ref()?;
+        let video = st.offer.videos.first()?;
+        Some(MediaKeys {
+            audio_keys: st.offer.audio_keys,
+            video_keys: video.1,
+            viewer_audio_ssrc: st.offer.audio_ssrc,
+            viewer_video_ssrc: video.0,
+        })
+    }
+
+    /// Send the `0x1c` offer for the current media state.
+    async fn send_media_offer(&mut self) -> Result<(), SessionError> {
+        let Some(st) = self.media_offer.as_mut() else {
+            return Ok(());
+        };
+        if st.offer_out {
+            return Ok(());
+        }
+        let msg = st.offer.configuration(&st.sizes);
+        st.offer_out = true;
+        self.write_all(&msg).await
+    }
+
+    /// Handle a media-stream reply (message 1/2/3 from a 1010 rectangle).
+    async fn handle_media_reply(
+        &mut self,
+        reply: drp_protocol::media_options::MediaReply,
+    ) -> Result<(), SessionError> {
+        use drp_protocol::media_options::MediaReply;
+        log::info!("media reply: {reply:?}");
+        self.media_reply = Some(reply.clone());
+        match reply {
+            MediaReply::Ports {
+                audio_port,
+                video_port,
+                video2_port,
+            } => {
+                self.media_ports = Some(MediaPorts {
+                    audio: audio_port,
+                    video: video_port,
+                    video2: video2_port,
+                });
+                // The Mac named its ports: send the offer if we have one.
+                self.send_media_offer().await?;
+            }
+            MediaReply::Answer { videos } => {
+                if let Some(st) = self.media_offer.as_mut() {
+                    st.offer_out = false;
+                }
+                self.media_answered = true;
+                log::info!("media answer accepted for {videos} video leg(s)");
+            }
+            MediaReply::Error { kind, sub_code } => {
+                if let Some(st) = self.media_offer.as_mut() {
+                    st.offer_out = false;
+                }
+                return Err(SessionError::Protocol(format!(
+                    "media stream refused (type {kind}, sub-code {sub_code})"
+                )));
+            }
+            MediaReply::Other(kind) => {
+                log::debug!("media reply type {kind} ignored");
+            }
+        }
         Ok(())
     }
 

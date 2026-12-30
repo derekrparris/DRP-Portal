@@ -538,6 +538,8 @@ dependencies = [
  "log",
  "md-5",
  "num-bigint",
+ "rand",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",

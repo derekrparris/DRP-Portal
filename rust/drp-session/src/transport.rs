@@ -25,6 +25,10 @@ pub enum TransportKind {
 pub struct Connection {
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
     pub writer: Box<dyn AsyncWrite + Unpin + Send>,
+    /// The remote address the TCP connection reached (for direct UDP media
+    /// legs, which go to the same host on the media ports). `None` for the
+    /// tailnet transport, whose peer is only known by name inside tsnet.
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 /// Errors from establishing a transport.
@@ -74,6 +78,12 @@ pub fn tailscale_node() -> Option<Node> {
     tailscale_slot().read().ok().and_then(|slot| slot.clone())
 }
 
+/// The loopback SOCKS5 + LocalAPI address of the embedded tsnet node, if a
+/// node is installed and its loopback listener is up.
+pub fn tailscale_loopback() -> Option<drp_tailscale::Loopback> {
+    tailscale_node()?.loopback().ok()
+}
+
 /// Connect to `host:port` over the given transport kind.
 pub async fn connect(
     kind: &TransportKind,
@@ -106,10 +116,12 @@ async fn connect_tcp(
     };
     // Interactive remote desktop: latency matters more than packet efficiency.
     let _ = stream.set_nodelay(true);
+    let peer = stream.peer_addr().ok();
     let (reader, writer) = stream.into_split();
     Ok(Connection {
         reader: Box::new(reader),
         writer: Box::new(writer),
+        peer,
     })
 }
 
@@ -130,5 +142,6 @@ async fn connect_tailscale(
     Ok(Connection {
         reader: Box::new(reader),
         writer: Box::new(writer),
+        peer: None,
     })
 }

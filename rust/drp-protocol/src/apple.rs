@@ -76,6 +76,24 @@ pub fn high_performance_encodings() -> Vec<i32> {
     ]
 }
 
+/// The encodings a High Performance session with Adaptive media advertises:
+/// the media stream (`0x3f2`) first, then the High Performance encodings.
+///
+/// The Mac's preferred codec is the first it knows in the list; when that is
+/// the media stream, the framebuffer sender sends no pixels (only cursor
+/// shapes, layouts and the stream's ports), keeping the Mac's two framing
+/// threads from racing on the record layer.
+pub fn media_encodings() -> Vec<i32> {
+    use crate::messages::encoding;
+    let mut out = vec![encoding::APPLE_MEDIA_ANNOUNCE];
+    out.extend(
+        high_performance_encodings()
+            .into_iter()
+            .filter(|&e| e != encoding::APPLE_MEDIA_ANNOUNCE),
+    );
+    out
+}
+
 /// `0x12` SetEncryption command 1 (start encryption, AES-128 method 1).
 ///
 /// Full byte form observed on the wire: `12 00 0001 0001 0001 00000001`
@@ -649,6 +667,17 @@ mod tests {
         let region = &msg[d_start + 2..d_start + 2 + 120];
         assert!(region.starts_with(b"Screen Sharing Virtual Display"));
         assert_eq!(region[30], 0);
+    }
+
+    #[test]
+    fn media_encodings_put_the_media_stream_first() {
+        let encs = media_encodings();
+        assert_eq!(encs[0], crate::messages::encoding::APPLE_MEDIA_ANNOUNCE);
+        assert!(encs.contains(&crate::messages::encoding::APPLE_ZLIB_16BIT));
+        let mut sorted = encs.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), encs.len(), "no duplicates");
     }
 
     #[test]

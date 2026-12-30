@@ -13,6 +13,8 @@ drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
 drp-tailscale = { path = "../drp-tailscale", version = "0.1.0" }
 thiserror.workspace = true
 log.workspace = true
+rand.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
