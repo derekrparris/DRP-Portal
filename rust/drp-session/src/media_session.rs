@@ -170,10 +170,22 @@ impl MediaSession {
         let shutdown = Arc::new(AtomicBool::new(false));
         let strips = config.strips;
 
-        let audio_socket =
-            open_socket(&config.route, config.audio_port, config.audio_local_port).await?;
-        let video_socket =
-            open_socket(&config.route, config.video_port, config.video_local_port).await?;
+        let audio_socket = open_socket(
+            &config.route,
+            config.audio_port,
+            config.audio_local_port,
+            None,
+        )
+        .await?;
+        // The Mac sends each picture as one burst at link speed; a small
+        // default receive buffer drops datagrams of a large keyframe.
+        let video_socket = open_socket(
+            &config.route,
+            config.video_port,
+            config.video_local_port,
+            Some(VIDEO_RECEIVE_BUFFER),
+        )
+        .await?;
 
         let mut tasks = Vec::new();
 
@@ -245,10 +257,14 @@ impl Drop for MediaSession {
 /// direct socket binds `0.0.0.0:<port>` with `SO_REUSEADDR`/`SO_REUSEPORT`
 /// (another session on this host can share the port; the connected peer
 /// demultiplexes) and connects to `peer:<port>`.
+/// Receive buffer asked for on the video UDP socket (4 MB).
+const VIDEO_RECEIVE_BUFFER: usize = 4 << 20;
+
 async fn open_socket(
     route: &MediaUdpRoute,
     port: u16,
     local_port: Option<u16>,
+    recv_buffer: Option<usize>,
 ) -> Result<MediaSocket, MediaError> {
     match route {
         MediaUdpRoute::Direct { peer } => {
@@ -267,6 +283,12 @@ async fn open_socket(
             socket.set_reuse_address(true)?;
             #[cfg(unix)]
             socket.set_reuse_port(true)?;
+            if let Some(size) = recv_buffer {
+                // Best effort: the OS may cap it (e.g. net.core.rmem_max on Linux).
+                if let Err(e) = socket.set_recv_buffer_size(size) {
+                    log::warn!("could not set UDP receive buffer to {size}: {e}");
+                }
+            }
             socket.bind(&at.into())?;
             socket.connect(&to.into())?;
             socket.set_nonblocking(true)?;

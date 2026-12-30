@@ -382,6 +382,9 @@ async fn main() -> ExitCode {
     let mut media_errors = 0usize;
 
     let start = Instant::now();
+    // Time from the first media video unit, so the rate is not diluted by the
+    // negotiation wait (the RFB handshake, ports, 0x1c offer/answer, IDR).
+    let mut first_media_frame: Option<Instant> = None;
     let mut frames = 0usize;
     while frames < args.frames {
         if args.adaptive_media {
@@ -460,6 +463,7 @@ async fn main() -> ExitCode {
                         // With the media stream preferred the Mac sends no
                         // pixel rectangles; a decoded video access unit is the
                         // frame.
+                        first_media_frame.get_or_insert_with(Instant::now);
                         frames += 1;
                     }
                     drp_session::media_session::MediaEvent::AudioFrame { .. } => {
@@ -524,10 +528,18 @@ async fn main() -> ExitCode {
         }
     }
     let elapsed = start.elapsed();
+    // For adaptive media, report the frame rate over the media window only.
+    let media_elapsed = first_media_frame.map(|t| t.elapsed()).unwrap_or(elapsed);
 
     if args.adaptive_media {
         println!(
             "media:          video access units={video_units} (keyframes={keyframes}) audio frames={audio_frames} errors={media_errors}"
+        );
+        println!(
+            "media rate:     {} video frame(s) in {:?} ({:.1} fps)",
+            video_units,
+            media_elapsed,
+            video_units as f64 / media_elapsed.as_secs_f64().max(1e-9)
         );
     }
 

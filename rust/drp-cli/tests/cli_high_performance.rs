@@ -479,5 +479,9 @@ fn cli_adaptive_media_receives_video_access_units() {
     );
     assert!(stdout.contains("video access units=3"), "stdout: {stdout}");
     assert!(stdout.contains("keyframes=3"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("media rate:     3 video frame(s)"),
+        "stdout: {stdout}"
+    );
     let _ = handle.join();
 }

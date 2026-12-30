@@ -398,9 +398,29 @@ async fn run_session(
             std::time::Duration::from_millis(50),
             session.next_message_type(),
         );
-        let msg_type = match poll.await {
-            Err(_) => continue, // timeout: loop back to check commands
-            Ok(Ok(Some(t))) => t,
+        // On timeout (no RFB message within 50 ms) fall through to drain
+        // media events and check commands; do not `continue` or media events
+        // would be starved when the Mac sends no RFB pixels.
+        match poll.await {
+            Err(_) => {} // timeout
+            Ok(Ok(Some(msg_type))) => match session.handle_message(msg_type).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    listener.on_event(SessionEventFfi::State {
+                        state: SessionStateFfi::Closed,
+                    });
+                    return;
+                }
+                Err(e) => {
+                    listener.on_event(SessionEventFfi::Error {
+                        message: e.to_string(),
+                    });
+                    listener.on_event(SessionEventFfi::State {
+                        state: SessionStateFfi::Closed,
+                    });
+                    return;
+                }
+            },
             Ok(Ok(None)) => {
                 listener.on_event(SessionEventFfi::State {
                     state: SessionStateFfi::Closed,
@@ -408,24 +428,6 @@ async fn run_session(
                 return;
             }
             Ok(Err(e)) => {
-                listener.on_event(SessionEventFfi::Error {
-                    message: e.to_string(),
-                });
-                listener.on_event(SessionEventFfi::State {
-                    state: SessionStateFfi::Closed,
-                });
-                return;
-            }
-        };
-        match session.handle_message(msg_type).await {
-            Ok(true) => {}
-            Ok(false) => {
-                listener.on_event(SessionEventFfi::State {
-                    state: SessionStateFfi::Closed,
-                });
-                return;
-            }
-            Err(e) => {
                 listener.on_event(SessionEventFfi::Error {
                     message: e.to_string(),
                 });
