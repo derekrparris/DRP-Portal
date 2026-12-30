@@ -183,8 +183,11 @@ impl MediaSession {
             let shutdown = Arc::clone(&shutdown);
             let srtp = SrtpReceiver::new(&config.audio_keys.1);
             let rtcp = SrtcpReceiver::new(&config.audio_keys.1);
+            let sender = Arc::new(tokio::sync::Mutex::new(SrtcpSender::new(
+                &config.audio_keys.0,
+            )));
             tasks.push(tokio::spawn(async move {
-                audio_loop(audio_socket, srtp, rtcp, events, shutdown).await;
+                audio_loop(audio_socket, srtp, rtcp, sender, events, shutdown).await;
             }));
         }
 
@@ -293,14 +296,27 @@ async fn audio_loop(
     socket: MediaSocket,
     mut srtp: SrtpReceiver,
     mut rtcp: SrtcpReceiver,
+    sender: Arc<tokio::sync::Mutex<SrtcpSender>>,
     events: Arc<Mutex<Vec<MediaEvent>>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let viewer_ssrc = 0x4452_5032u32; // "DRP2" — audio RTCP sender SSRC
+    let mut last_report = tokio::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
-        let n = match socket.recv(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
+        // A receiver report once a second keeps the audio leg alive (and, over
+        // SOCKS5 UDP, tells the proxy our datagram source address).
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            last_report = tokio::time::Instant::now();
+            let rr = rtcp_receiver_report(viewer_ssrc);
+            let protected = sender.lock().await.protect(&rr);
+            let _ = socket.send(&protected).await;
+        }
+        let n = match tokio::time::timeout(Duration::from_millis(250), socket.recv(&mut buf)).await
+        {
+            Err(_) => continue,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
                 if !shutdown.load(Ordering::SeqCst) {
                     push_event(&events, MediaEvent::Error(format!("audio recv: {e}")));
                 }
@@ -371,9 +387,21 @@ async fn video_loop(
     const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
     while !shutdown.load(Ordering::SeqCst) {
-        let n = match socket.recv(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
+        // A receiver report once a second keeps the leg alive (and, over
+        // SOCKS5 UDP, tells the proxy our datagram source address so it can
+        // forward the Mac's datagrams back to us). Send it even when nothing
+        // arrives: that first datagram is what opens the UDP association.
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            last_report = tokio::time::Instant::now();
+            let rr = rtcp_receiver_report(viewer_ssrc);
+            let protected = sender.lock().await.protect(&rr);
+            let _ = socket.send(&protected).await;
+        }
+        let n = match tokio::time::timeout(Duration::from_millis(250), socket.recv(&mut buf)).await
+        {
+            Err(_) => continue,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
                 if !shutdown.load(Ordering::SeqCst) {
                     push_event(&events, MediaEvent::Error(format!("video recv: {e}")));
                 }
@@ -440,14 +468,6 @@ async fn video_loop(
             Err(e) => {
                 push_event(&events, MediaEvent::Error(format!("video srtp: {e}")));
             }
-        }
-
-        // A receiver report once a second keeps the leg alive.
-        if last_report.elapsed() >= Duration::from_secs(1) {
-            last_report = tokio::time::Instant::now();
-            let rr = rtcp_receiver_report(viewer_ssrc);
-            let protected = sender.lock().await.protect(&rr);
-            let _ = socket.send(&protected).await;
         }
 
         // No authentic video packet for the stall timeout: report once so the
