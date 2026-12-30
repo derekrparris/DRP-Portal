@@ -88,12 +88,19 @@ for slice in "$XCFW"/ios-arm64 "$XCFW"/ios-arm64_x86_64-simulator "$XCFW"/macos-
     continue
   fi
   lib="$(find "$slice" -maxdepth 1 -name 'libtailscale*.a' | head -1)"
+  # Capture the symbol table once. `nm ... | grep -q` is not usable here: grep
+  # exits on the first match, nm gets SIGPIPE, and `set -o pipefail` turns that
+  # into a failed pipeline — so a symbol that IS present reads as missing
+  # whenever nm's output outgrows the pipe buffer (the macOS slice does).
+  SYMS="$(nm -g "$lib" 2>/dev/null || true)"
   missing=""
   for sym in _tailscale_new _tailscale_start _tailscale_close _tailscale_set_dir \
              _tailscale_set_hostname _tailscale_set_authkey _tailscale_set_control_url \
              _tailscale_set_logfd _tailscale_getips _tailscale_dial _tailscale_loopback \
              _tailscale_status_json _tailscale_errmsg _tailscale_listen_packet; do
-    if ! nm -g "$lib" 2>/dev/null | grep -q " ${sym}$"; then
+    # Pure-bash match: no pipeline, so no SIGPIPE and no pipefail surprise.
+    # nm lines look like "000000000000002e0 T _tailscale_status_json".
+    if [[ $'\n'"$SYMS"$'\n' != *" ${sym}"$'\n'* ]]; then
       missing="$missing $sym"
     fi
   done
