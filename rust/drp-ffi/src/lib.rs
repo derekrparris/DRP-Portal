@@ -556,3 +556,50 @@ async fn run_session(
 pub fn protocol_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
+
+/// Connect, authenticate and negotiate, then disconnect — the "Test
+/// connection" action in the Add Host sheet.
+///
+/// Returns the server's `SessionInfoFfi` (protocol, auth method, desktop
+/// name, geometry) on success, or the error message on failure. Blocks the
+/// calling thread for the length of the handshake, so call it off the main
+/// actor.
+#[uniffi::export]
+pub fn probe(options: ConnectOptionsFfi) -> Result<SessionInfoFfi, ProbeError> {
+    let opts = to_connect_options(&options);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| ProbeError::Failed {
+            message: format!("runtime: {e}"),
+        })?;
+    rt.block_on(async move {
+        let session = Session::connect(&opts)
+            .await
+            .map_err(|e| ProbeError::Failed {
+                message: e.to_string(),
+            })?;
+        let info = session
+            .info
+            .as_ref()
+            .map(|info| SessionInfoFfi {
+                protocol: format!("{:?}", info.protocol),
+                auth_method: info.auth_method.name().to_string(),
+                desktop_name: info.server.name.clone(),
+                width: info.server.width,
+                height: info.server.height,
+            })
+            .ok_or_else(|| ProbeError::Failed {
+                message: "server sent no ServerInit".into(),
+            });
+        let _ = session.disconnect().await;
+        info
+    })
+}
+
+/// Why a `probe` failed.
+#[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
+pub enum ProbeError {
+    #[error("{message}")]
+    Failed { message: String },
+}
