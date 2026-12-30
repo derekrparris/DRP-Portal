@@ -59,7 +59,10 @@ final class TailscaleModel {
     }
 
     /// The name this node shows up under in the Tailscale admin console.
-    nonisolated static func defaultHostname() -> String {
+    ///
+    /// `UIDevice.current` is main-actor isolated in the current SDK, and the
+    /// only caller (`start`) is main-actor too, so this stays on the actor.
+    static func defaultHostname() -> String {
         let name = UIDevice.current.name
             .lowercased()
             .replacingOccurrences(of: " ", with: "-")
