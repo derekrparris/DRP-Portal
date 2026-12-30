@@ -40,10 +40,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          manifest-path: rust/Cargo.toml
-          command: check
+      # cargo-deny-action is a Docker container action and cannot run on the
+      # macOS runner; install the binary and run it directly.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - run: cargo deny check
 
   ios:
     name: iOS simulator build
