@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use drp_protocol::media::{HevcDepacketizer, PAYLOAD_AAC_ELD, PAYLOAD_HEVC, PushResult, has_irap};
+use drp_protocol::media::{
+    HevcDepacketizer, PAYLOAD_AAC_ELD, PAYLOAD_HEVC, PushResult, ReorderBuffer, has_irap,
+};
 use drp_protocol::media_options::KeyPair;
 use drp_protocol::srtp::{
     RtpHeader, SrtcpReceiver, SrtcpSender, SrtpError, SrtpReceiver, rtcp_pli, rtcp_receiver_report,
@@ -125,6 +127,10 @@ pub enum MediaEvent {
     },
     /// A media-leg error (SRTP failure, socket error).
     Error(String),
+    /// No authenticated video packet arrived within the stall timeout after
+    /// the media stream started (e.g. UDP blocked). The caller may fall back
+    /// to the TCP framebuffer.
+    Stalled(String),
 }
 
 /// Configuration for the media receivers.
@@ -358,6 +364,11 @@ async fn video_loop(
     let viewer_ssrc = 0x4452_5031u32; // "DRP1" — our RTCP sender SSRC
     let mut saw_keyframe = false;
     let mut last_pli = tokio::time::Instant::now();
+    let mut reorder = ReorderBuffer::new(8);
+    let started = tokio::time::Instant::now();
+    let mut last_authentic = started;
+    let mut stalled_reported = false;
+    const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
     while !shutdown.load(Ordering::SeqCst) {
         let n = match socket.recv(&mut buf).await {
@@ -382,8 +393,12 @@ async fn video_loop(
                 if header.payload_type != PAYLOAD_HEVC {
                     continue;
                 }
+                last_authentic = tokio::time::Instant::now();
                 if media_ssrc.load(Ordering::Relaxed) == 0 {
                     media_ssrc.store(header.ssrc, Ordering::Relaxed);
+                }
+                if !reorder.accept(&header) {
+                    continue;
                 }
                 let payload = &data[header.payload.0..header.payload.1];
                 match depacketizer.push(&header, payload) {
@@ -433,6 +448,16 @@ async fn video_loop(
             let rr = rtcp_receiver_report(viewer_ssrc);
             let protected = sender.lock().await.protect(&rr);
             let _ = socket.send(&protected).await;
+        }
+
+        // No authentic video packet for the stall timeout: report once so the
+        // caller can fall back to the TCP framebuffer.
+        if !stalled_reported && last_authentic.elapsed() >= STALL_TIMEOUT {
+            stalled_reported = true;
+            push_event(
+                &events,
+                MediaEvent::Stalled(format!("no media packet for {}s", STALL_TIMEOUT.as_secs())),
+            );
         }
     }
 }

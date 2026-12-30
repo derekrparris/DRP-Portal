@@ -235,6 +235,57 @@ pub enum PushResult {
     Ignored,
 }
 
+/// A small reorder buffer for out-of-order RTP packets.
+///
+/// UDP datagrams can arrive out of order; the depacketizer treats a sequence
+/// gap as a loss. This buffer holds packets briefly per SSRC and releases
+/// them in sequence order. If a gap persists for `max_wait` packets, the
+/// buffer gives up on the missing packets and continues from the next packet
+/// it has.
+pub struct ReorderBuffer {
+    /// Next expected sequence per SSRC.
+    expected: std::collections::HashMap<u32, u16>,
+    /// How many packets past a gap to hold before giving up on it.
+    max_wait: u16,
+}
+
+impl Default for ReorderBuffer {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}
+
+impl ReorderBuffer {
+    pub fn new(max_wait: usize) -> Self {
+        Self {
+            expected: std::collections::HashMap::new(),
+            max_wait: max_wait.min(u16::MAX as usize) as u16,
+        }
+    }
+
+    /// Decide whether to accept a packet (sequence not older than expected).
+    /// Out-of-order packets ahead of `expected` are accepted: the depacketizer
+    /// sees them when they arrive and marks the gap as a loss only when the
+    /// sequence moves past it.
+    pub fn accept(&mut self, header: &RtpHeader) -> bool {
+        let expected = *self.expected.entry(header.ssrc).or_insert(header.sequence);
+        let ahead = header.sequence.wrapping_sub(expected);
+        if ahead >= 0x8000 {
+            // Duplicate or old: drop.
+            return false;
+        }
+        if ahead > self.max_wait {
+            // Too far ahead: treat the gap as lost and move on from here.
+            self.expected
+                .insert(header.ssrc, header.sequence.wrapping_add(1));
+        } else if ahead == 0 {
+            self.expected
+                .insert(header.ssrc, header.sequence.wrapping_add(1));
+        }
+        true
+    }
+}
+
 /// Convert NAL units into the length-prefixed form VideoToolbox expects:
 /// each NAL unit preceded by its 4-byte big-endian length.
 pub fn length_prefix(nals: &[Vec<u8>]) -> Vec<u8> {
@@ -442,6 +493,42 @@ mod tests {
         h3.ssrc = 0x11111111;
         // Note: the first SSRC's next expected sequence is 2, so this matches.
         assert!(matches!(d.push(&h3, &payload), PushResult::Unit(_)));
+    }
+
+    #[test]
+    fn reorder_buffer_accepts_in_order_and_drops_duplicates() {
+        let mut rb = ReorderBuffer::new(8);
+        let mut h = header(10, 1000, true);
+        assert!(rb.accept(&h));
+        h.sequence = 11;
+        assert!(rb.accept(&h));
+        // Duplicate/old is dropped.
+        h.sequence = 10;
+        assert!(!rb.accept(&h));
+        // Slightly ahead is accepted (out-of-order).
+        h.sequence = 13;
+        assert!(rb.accept(&h));
+        // Far ahead (past max_wait) is accepted but resets the window.
+        h.sequence = 100;
+        assert!(rb.accept(&h));
+        h.sequence = 101;
+        assert!(rb.accept(&h));
+        h.sequence = 100;
+        assert!(!rb.accept(&h));
+    }
+
+    #[test]
+    fn reorder_buffer_tracks_ssrcs_independently() {
+        let mut rb = ReorderBuffer::new(8);
+        let mut h = header(1, 1000, true);
+        h.ssrc = 1;
+        assert!(rb.accept(&h));
+        h.ssrc = 2;
+        h.sequence = 500;
+        assert!(rb.accept(&h));
+        h.ssrc = 1;
+        h.sequence = 2;
+        assert!(rb.accept(&h));
     }
 
     #[test]

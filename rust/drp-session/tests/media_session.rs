@@ -411,6 +411,7 @@ async fn media_negotiation_and_srtp_video_audio_delivery() {
                     got_audio = true;
                 }
                 MediaEvent::Error(e) => panic!("media error: {e}"),
+                MediaEvent::Stalled(e) => panic!("media stalled: {e}"),
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

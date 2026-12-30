@@ -499,6 +499,14 @@ async fn run_session(
                     drp_session::media_session::MediaEvent::Error(message) => {
                         listener.on_event(SessionEventFfi::Error { message })
                     }
+                    drp_session::media_session::MediaEvent::Stalled(message) => {
+                        // UDP media did not arrive: drop the media session so the
+                        // framebuffer path (High Performance TCP) continues.
+                        listener.on_event(SessionEventFfi::Error {
+                            message: format!("media stalled: {message}"),
+                        });
+                        media = None;
+                    }
                 }
             }
         }

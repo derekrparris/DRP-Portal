@@ -238,7 +238,7 @@ fn print_frame_stats(fb: &Framebuffer) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     env_logger::init();
-    let args = parse_args();
+    let mut args = parse_args();
     let options = options_from(&args);
 
     let _tailscale_node = if args.tailscale {
@@ -468,6 +468,12 @@ async fn main() -> ExitCode {
                     drp_session::media_session::MediaEvent::Error(e) => {
                         media_errors += 1;
                         eprintln!("media error: {e}");
+                    }
+                    drp_session::media_session::MediaEvent::Stalled(e) => {
+                        eprintln!("media stalled: {e} (falling back to the TCP framebuffer)");
+                        media = None;
+                        media_started = false;
+                        args.adaptive_media = false;
                     }
                 }
             }
