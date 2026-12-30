@@ -138,9 +138,12 @@ impl SessionKeys {
     }
 }
 
-/// Length of an RTP header including CSRC list and header extension
-/// (i.e. the offset where the payload starts).
-pub fn rtp_header_len(data: &[u8]) -> Result<usize, SrtpError> {
+/// Parse the RTP header layout: returns `(payload_start, extension_profile)`.
+///
+/// Header: 12-byte fixed header, `4*cc` bytes of CSRCs, then (if the X bit is
+/// set) a 4-byte extension header `u16 profile || u16 length_in_32bit_words`
+/// followed by `length * 4` bytes of extension data.
+fn rtp_layout(data: &[u8]) -> Result<(usize, Option<u16>), SrtpError> {
     if data.len() < 2 || data[0] >> 6 != 2 {
         return Err(SrtpError::NotRtp);
     }
@@ -153,29 +156,30 @@ pub fn rtp_header_len(data: &[u8]) -> Result<usize, SrtpError> {
     }
     let cc = usize::from(data[0] & 0x0f);
     let mut at = 12 + 4 * cc;
+    let mut profile = None;
     if data[0] & 0x10 != 0 {
         if data.len() < at + 4 {
             return Err(SrtpError::NotRtp);
         }
+        profile = Some(u16::from_be_bytes([data[at], data[at + 1]]));
         let words = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
         at += 4 + 4 * words;
     }
-    Ok(at)
+    Ok((at, profile))
+}
+
+/// Length of an RTP header including CSRC list and header extension
+/// (i.e. the offset where the payload starts).
+pub fn rtp_header_len(data: &[u8]) -> Result<usize, SrtpError> {
+    Ok(rtp_layout(data)?.0)
 }
 
 /// Parse an RTP header (tells RTCP apart first: packet types 200–207).
 pub fn rtp_header(data: &[u8]) -> Result<RtpHeader, SrtpError> {
-    let at = rtp_header_len(data)?;
-    let mut refresh = false;
-    if data[0] & 0x10 != 0 {
-        // Extension header starts at `at - 4 - 4*words`; the profile is its
-        // first u16. Recompute the start from the length words.
-        let words = usize::from(u16::from_be_bytes([data[at - 2], data[at - 1]]));
-        let ext_start = at - 4 - 4 * words;
-        let profile = u16::from_be_bytes([data[ext_start], data[ext_start + 1]]);
-        refresh =
-            profile & !EXTENSION_VARIES == EXTENSION_PROFILE && profile & EXTENSION_REFRESH != 0;
-    }
+    let (at, profile) = rtp_layout(data)?;
+    let refresh = profile.is_some_and(|profile| {
+        profile & !EXTENSION_VARIES == EXTENSION_PROFILE && profile & EXTENSION_REFRESH != 0
+    });
     if data.len() < at + AUTH_TAG_LEN {
         return Err(SrtpError::NotRtp);
     }
@@ -579,5 +583,32 @@ mod tests {
         let h = rtp_header(&pkt).unwrap();
         assert!(h.refresh);
         assert_eq!(h.payload, (16, 16));
+    }
+
+    #[test]
+    fn rtp_header_with_nonzero_extension_data() {
+        // Regression: the extension length must be read from the extension
+        // header (profile || words), not from the end of the extension data.
+        // A 2-word (8-byte) extension whose data is not zero used to make
+        // the old parser underflow and panic.
+        let mut pkt = vec![0x90, 100, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+        pkt.extend_from_slice(&0x9331u16.to_be_bytes()); // profile (refresh bit)
+        pkt.extend_from_slice(&2u16.to_be_bytes()); // 2 words = 8 bytes of data
+        pkt.extend_from_slice(&[0xff; 8]); // extension data
+        pkt.extend_from_slice(&[0u8; AUTH_TAG_LEN]);
+        let h = rtp_header(&pkt).unwrap();
+        assert!(h.refresh);
+        assert_eq!(h.payload.0, 12 + 4 + 8);
+        assert_eq!(h.payload.1, 12 + 4 + 8);
+
+        // A non-refresh profile with data.
+        let mut pkt2 = vec![0x90, 100, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2];
+        pkt2.extend_from_slice(&0x9301u16.to_be_bytes());
+        pkt2.extend_from_slice(&3u16.to_be_bytes());
+        pkt2.extend_from_slice(&[0xab; 12]);
+        pkt2.extend_from_slice(&[0u8; AUTH_TAG_LEN]);
+        let h2 = rtp_header(&pkt2).unwrap();
+        assert!(!h2.refresh);
+        assert_eq!(h2.payload.0, 12 + 4 + 12);
     }
 }
