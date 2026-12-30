@@ -34,6 +34,28 @@ fn compress(data: &[u8]) -> Vec<u8> {
     enc.finish().unwrap()
 }
 
+/// Pick a free UDP port on 127.0.0.1.
+fn free_udp_port() -> u16 {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.local_addr().unwrap().port()
+}
+
+/// Bind a UDP socket with SO_REUSEADDR/SO_REUSEPORT so the mock can send from
+/// the same port number the client binds on 0.0.0.0.
+fn bind_reuse_udp(ip: &str, port: u16) -> std::net::UdpSocket {
+    let addr: std::net::SocketAddr = format!("{ip}:{port}").parse().unwrap();
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket.set_reuse_port(true).unwrap();
+    socket.bind(&addr.into()).unwrap();
+    socket.into()
+}
+
 fn read_exact(s: &mut std::net::TcpStream, n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     s.read_exact(&mut buf).expect("server read");
@@ -47,11 +69,21 @@ fn write_all(s: &mut std::net::TcpStream, b: &[u8]) {
 /// Mock Apple 003.889 HP server: Apple DH auth, prelude, rekey, record layer,
 /// encrypted preface, one 4x2 framebuffer update (red left column, green right).
 fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
-    spawn_server_with(false)
+    spawn_server_with(ServerMode::Basic)
+}
+
+/// What the mock does after the first framebuffer update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerMode {
+    Basic,
+    /// Answer a dynamic resize request (0x1d) with a 0x451 layout.
+    Resize,
+    /// Negotiate media and send an SRTP HEVC video access unit over UDP.
+    Media,
 }
 
 /// Same mock, optionally answering a dynamic resize request (0x1d) with a 0x451 layout.
-fn spawn_server_with(answer_resize: bool) -> (u16, std::thread::JoinHandle<()>) {
+fn spawn_server_with(mode: ServerMode) -> (u16, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
@@ -182,7 +214,7 @@ fn spawn_server_with(answer_resize: bool) -> (u16, std::thread::JoinHandle<()>) 
         let records = layer.encrypt_message(&upd.into_vec());
         write_all(&mut sock, &records);
 
-        if answer_resize {
+        if mode == ServerMode::Resize {
             // The CLI first narrows the armed/polled region to 1x1 (0x09 + 0x03),
             // then sends a dynamic 0x1d after the first frame.
             for expected in [0x09u8, 0x03u8] {
@@ -243,6 +275,82 @@ fn spawn_server_with(answer_resize: bool) -> (u16, std::thread::JoinHandle<()>) 
             write_all(&mut sock, &records);
         }
 
+        if mode == ServerMode::Media {
+            // The CLI advertised 0x3f2 first; send media message 1 (ports), read
+            // the 0x1c offer, send message 2 (answer), then SRTP HEVC video.
+            // The client binds 0.0.0.0:<audio/video port>; the mock sends from
+            // 127.0.0.1:<same port> (SO_REUSEADDR/SO_REUSEPORT).
+            let audio_port = free_udp_port();
+            let video_port = free_udp_port();
+            let mut ports = vec![0u8; 36];
+            ports[0..2].copy_from_slice(&1u16.to_be_bytes());
+            ports[2..4].copy_from_slice(&1u16.to_be_bytes());
+            ports[8..10].copy_from_slice(&audio_port.to_be_bytes());
+            ports[10..14].copy_from_slice(&1u32.to_be_bytes());
+            ports[14..16].copy_from_slice(&video_port.to_be_bytes());
+            ports[16..20].copy_from_slice(&1u32.to_be_bytes());
+            let mut upd = Writer::new();
+            upd.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+            upd.u16(0)
+                .u16(0)
+                .u16(0)
+                .u16(0)
+                .i32(encoding::APPLE_MEDIA_ANNOUNCE)
+                .u16(ports.len() as u16)
+                .bytes(&ports);
+            let records = layer.encrypt_message(&upd.into_vec());
+            write_all(&mut sock, &records);
+
+            // Read the client's 0x1c offer.
+            let lb = read_exact(&mut sock, 2);
+            let len = u16::from_be_bytes([lb[0], lb[1]]) as usize;
+            let ct = read_exact(&mut sock, len);
+            let offer = layer.decrypt(&ct).expect("decrypt 0x1c offer");
+            assert_eq!(offer[0], 0x1c, "expected MediaStreamOptions offer");
+            let parsed = drp_protocol::media_options::parse_media_options(&offer).unwrap();
+            let (_, video_server_key) = parsed.video1_keys.expect("video keys");
+
+            // Send media message 2 (answer).
+            let mut answer = vec![0u8; 18 + 2 + 3];
+            answer[0..2].copy_from_slice(&2u16.to_be_bytes());
+            answer[2..4].copy_from_slice(&1u16.to_be_bytes());
+            answer[8..10].copy_from_slice(&2u16.to_be_bytes());
+            answer[10..12].copy_from_slice(&3u16.to_be_bytes());
+            answer[12..14].copy_from_slice(&0u16.to_be_bytes());
+            let mut upd = Writer::new();
+            upd.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+            upd.u16(0)
+                .u16(0)
+                .u16(0)
+                .u16(0)
+                .i32(encoding::APPLE_MEDIA_ANNOUNCE)
+                .u16(answer.len() as u16)
+                .bytes(&answer);
+            let records = layer.encrypt_message(&upd.into_vec());
+            write_all(&mut sock, &records);
+
+            // Send SRTP video from 127.0.0.1:video_port to the client's
+            // 0.0.0.0:video_port (SO_REUSEADDR/SO_REUSEPORT lets both bind).
+            let udp = bind_reuse_udp("127.0.0.1", video_port);
+            let video_ssrc = 0x01020304u32;
+            let mut sender = drp_protocol::srtp::SrtpSender::new(&video_server_key, video_ssrc);
+            for seq in 1u16..=200 {
+                let mut rtp = Vec::new();
+                rtp.push(0x80);
+                rtp.push(0x80 | drp_protocol::media::PAYLOAD_HEVC);
+                rtp.extend_from_slice(&seq.to_be_bytes());
+                rtp.extend_from_slice(&1000u32.to_be_bytes());
+                rtp.extend_from_slice(&video_ssrc.to_be_bytes());
+                let payload_start = rtp.len();
+                rtp.extend_from_slice(&[(19 << 1), 0x01]);
+                rtp.extend_from_slice(&7u16.to_be_bytes());
+                rtp.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+                sender.protect(&mut rtp, seq, payload_start).unwrap();
+                let _ = udp.send_to(&rtp, ("127.0.0.1", video_port));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
         let mut drain = [0u8; 64];
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = sock.read(&mut drain);
@@ -301,7 +409,7 @@ fn cli_probe_and_capture_high_performance() {
 
 #[test]
 fn cli_resize_flag_requests_and_reports_layout() {
-    let (port, handle) = spawn_server_with(true);
+    let (port, handle) = spawn_server_with(ServerMode::Resize);
     let bin = env!("CARGO_BIN_EXE_drp");
     let output = Command::new(bin)
         .args([
@@ -333,5 +441,43 @@ fn cli_resize_flag_requests_and_reports_layout() {
         "stdout: {stdout}"
     );
     assert!(stdout.contains("frame:          8x4"), "stdout: {stdout}");
+    let _ = handle.join();
+}
+
+#[test]
+fn cli_adaptive_media_receives_video_access_units() {
+    let (port, handle) = spawn_server_with(ServerMode::Media);
+    let bin = env!("CARGO_BIN_EXE_drp");
+    let output = Command::new(bin)
+        .args([
+            "capture",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--user",
+            "derek",
+            "--password",
+            "hunter2",
+            "--high-performance",
+            "--adaptive-media",
+            "--frames",
+            "3",
+        ])
+        .output()
+        .expect("run drp");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "drp failed: {stderr}");
+    assert!(stdout.contains("high perf:     true"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("media:          adaptive media requested"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("media:          ports audio="),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("video access units=3"), "stdout: {stdout}");
+    assert!(stdout.contains("keyframes=3"), "stdout: {stdout}");
     let _ = handle.join();
 }

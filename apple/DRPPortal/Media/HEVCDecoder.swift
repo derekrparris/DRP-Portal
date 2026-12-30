@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+import CoreMedia
+import CoreVideo
+import DRPFFI
+import Foundation
+import VideoToolbox
+
+/// VideoToolbox HEVC decoder for the Adaptive media stream.
+///
+/// The Rust core hands us complete HEVC access units as length-prefixed NAL
+/// units (4-byte big-endian length before each NAL). Parameter sets (VPS/SPS/
+/// PPS) arrive in-band in keyframe access units; we build the format
+/// description from them and feed every access unit as a `CMSampleBuffer`.
+/// Decoded frames come back as `CVPixelBuffer`s (4:4:4 8-bit, full range).
+final class HEVCDecoder {
+    /// Called on the decoder's queue with each decoded frame.
+    var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+
+    private var session: VTDecompressionSession?
+    private var formatDescription: CMVideoFormatDescription?
+    private var vps: [UInt8]?
+    private var sps: [UInt8]?
+    private var pps: [UInt8]?
+    private let queue = DispatchQueue(label: "com.drp.portal.hevc-decoder")
+    private var frameCount = 0
+    private(set) var lastError: String?
+
+    /// Feed one access unit (length-prefixed NAL units).
+    func decode(data: Data, timestamp: UInt32, isKeyframe: Bool) {
+        queue.async { [weak self] in
+            self?.decodeOnQueue(data: data, timestamp: timestamp, isKeyframe: isKeyframe)
+        }
+    }
+
+    func invalidate() {
+        queue.sync {
+            if let session {
+                VTDecompressionSessionInvalidate(session)
+            }
+            session = nil
+            formatDescription = nil
+        }
+    }
+
+    /// Number of frames decoded so far (read on the decoder queue).
+    var decodedFrames: Int {
+        queue.sync { frameCount }
+    }
+
+    private func decodeOnQueue(data: Data, timestamp: UInt32, isKeyframe: Bool) {
+        let nals = Self.splitLengthPrefixed(data)
+        guard !nals.isEmpty else { return }
+
+        // Harvest parameter sets from any access unit that carries them.
+        var haveParameterSets = false
+        for nal in nals {
+            guard let first = nal.first else { continue }
+            switch (first >> 1) & 0x3f {
+            case 32: vps = nal; haveParameterSets = true
+            case 33: sps = nal; haveParameterSets = true
+            case 34: pps = nal; haveParameterSets = true
+            default: break
+            }
+        }
+        if haveParameterSets || formatDescription == nil {
+            rebuildSessionIfPossible()
+        }
+        guard let session, let formatDescription else {
+            // No parameter sets yet: drop until the first keyframe with them.
+            return
+        }
+
+        // Build the sample buffer: AVCC-style length-prefixed NAL units,
+        // excluding parameter sets (VideoToolbox reads them from the format
+        // description).
+        var payload = Data()
+        for nal in nals {
+            guard let first = nal.first else { continue }
+            let nalType = (first >> 1) & 0x3f
+            if nalType == 32 || nalType == 33 || nalType == 34 { continue }
+            let len = UInt32(nal.count).bigEndian
+            withUnsafeBytes(of: len) { raw in
+                payload.append(contentsOf: raw)
+            }
+            payload.append(contentsOf: nal)
+        }
+        if payload.isEmpty { return }
+
+        var blockBuffer: CMBlockBuffer?
+        let status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: payload.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: payload.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == kCMBlockBufferNoErr, let blockBuffer else {
+            lastError = "CMBlockBufferCreateWithMemoryBlock failed: \\(status)"
+            return
+        }
+        payload.withUnsafeBytes { raw in
+            _ = CMBlockBufferReplaceDataBytes(
+                with: raw.baseAddress!, blockBuffer: blockBuffer,
+                offsetIntoDestination: 0, dataLength: payload.count)
+        }
+
+        var sampleBuffer: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 24_000),
+            presentationTimeStamp: CMTime(value: CMTimeValue(timestamp), timescale: 24_000),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = payload.count
+        let sampleStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: formatDescription,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sampleStatus == noErr, let sampleBuffer else {
+            lastError = "CMSampleBufferCreateReady failed: \\(sampleStatus)"
+            return
+        }
+
+        let decodeStatus = VTDecompressionSessionDecodeFrame(
+            session, sampleBuffer: sampleBuffer, flags: [],
+            infoFlagsOut: nil
+        ) { [weak self] status, flags, imageBuffer, pts, _ in
+            guard let self else { return }
+            if status != noErr {
+                self.lastError = "VTDecompressionSessionDecodeFrame: \\(status) flags \\(flags.rawValue)"
+                return
+            }
+            if let imageBuffer {
+                self.frameCount += 1
+                self.onFrame?(imageBuffer, pts)
+            }
+        }
+        if decodeStatus != noErr {
+            lastError = "VTDecompressionSessionDecodeFrame call failed: \\(decodeStatus)"
+            if isKeyframe {
+                // A failed keyframe may mean the session is stale; rebuild next time.
+                rebuildSessionIfPossible()
+            }
+        }
+    }
+
+    private func rebuildSessionIfPossible() {
+        guard let vps, let sps, let pps else { return }
+        var description: CMFormatDescription?
+        let status = vps.withUnsafeBufferPointer { vp in
+            sps.withUnsafeBufferPointer { sp in
+                pps.withUnsafeBufferPointer { pp in
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 3,
+                        parameterSetPointers: [vp.baseAddress!, sp.baseAddress!, pp.baseAddress!],
+                        parameterSetSizes: [vps.count, sps.count, pps.count],
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &description
+                    )
+                }
+            }
+        }
+        guard status == noErr, let description else {
+            lastError = "CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: \\(status)"
+            return
+        }
+        if let session {
+            VTDecompressionSessionInvalidate(session)
+        }
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
+        ]
+        var newSession: VTDecompressionSession?
+        let sessionStatus = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: description,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &newSession
+        )
+        guard sessionStatus == noErr, let newSession else {
+            lastError = "VTDecompressionSessionCreate failed: \\(sessionStatus)"
+            return
+        }
+        self.formatDescription = description
+        self.session = newSession
+    }
+
+    /// Split length-prefixed NAL units (4-byte big-endian lengths).
+    static func splitLengthPrefixed(_ data: Data) -> [[UInt8]] {
+        var nals: [[UInt8]] = []
+        var offset = 0
+        let bytes = [UInt8](data)
+        while offset + 4 <= bytes.count {
+            let len = (Int(bytes[offset]) << 24) | (Int(bytes[offset + 1]) << 16)
+                | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+            offset += 4
+            guard len > 0, offset + len <= bytes.count else { break }
+            nals.append(Array(bytes[offset..<offset + len]))
+            offset += len
+        }
+        return nals
+    }
+}

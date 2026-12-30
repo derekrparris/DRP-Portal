@@ -344,6 +344,8 @@ async fn video_loop(
     let media_ssrc = Arc::new(AtomicU32::new(0));
     let mut last_report = tokio::time::Instant::now();
     let viewer_ssrc = 0x4452_5031u32; // "DRP1" — our RTCP sender SSRC
+    let mut saw_keyframe = false;
+    let mut last_pli = tokio::time::Instant::now();
 
     while !shutdown.load(Ordering::SeqCst) {
         let n = match socket.recv(&mut buf).await {
@@ -375,6 +377,9 @@ async fn video_loop(
                 match depacketizer.push(&header, payload) {
                     PushResult::Unit(nals) => {
                         let irap = has_irap(&nals);
+                        if irap {
+                            saw_keyframe = true;
+                        }
                         push_event(
                             &events,
                             MediaEvent::VideoAccessUnit {
@@ -391,8 +396,17 @@ async fn video_loop(
                         let pli = rtcp_pli(viewer_ssrc, media_ssrc.load(Ordering::Relaxed));
                         let protected = sender.lock().await.protect(&pli);
                         let _ = socket.send(&protected).await;
+                        last_pli = tokio::time::Instant::now();
                     }
                     PushResult::Pending | PushResult::Ignored => {}
+                }
+                // No keyframe yet: ask for one at most once a second so the
+                // decoder can start.
+                if !saw_keyframe && last_pli.elapsed() >= Duration::from_secs(1) {
+                    last_pli = tokio::time::Instant::now();
+                    let pli = rtcp_pli(viewer_ssrc, media_ssrc.load(Ordering::Relaxed));
+                    let protected = sender.lock().await.protect(&pli);
+                    let _ = socket.send(&protected).await;
                 }
             }
             Err(SrtpError::Rtcp) | Err(SrtpError::Stale) => {}

@@ -52,6 +52,9 @@ pub struct ConnectOptionsFfi {
     pub auth_mode: AuthMode,
     pub transport: TransportConfig,
     pub quality: QualityPreset,
+    /// In High Performance mode, also negotiate Adaptive HEVC/AAC-ELD media
+    /// over UDP (0x1c offer when the Mac announces its ports).
+    pub adaptive_media: bool,
 }
 
 /// Session lifecycle state surfaced to the UI.
@@ -136,6 +139,22 @@ pub enum SessionEventFfi {
     },
     Cursor {
         cursor: CursorUpdateFfi,
+    },
+    /// One HEVC access unit from the Adaptive media stream (length-prefixed
+    /// NAL units ready for VideoToolbox).
+    VideoAccessUnit {
+        /// Length-prefixed NAL units (4-byte big-endian length before each NAL).
+        data: Vec<u8>,
+        timestamp: u32,
+        ssrc: u32,
+        /// True when the access unit contains an IDR (decoder reset point).
+        is_keyframe: bool,
+    },
+    /// One AAC-ELD access unit (480 samples at 48 kHz stereo) from the media stream.
+    AudioFrame {
+        data: Vec<u8>,
+        timestamp: u32,
+        ssrc: u32,
     },
     Error {
         message: String,
@@ -261,6 +280,7 @@ fn to_connect_options(o: &ConnectOptionsFfi) -> ConnectOptions {
     match o.quality {
         QualityPreset::HighPerformance => {
             options.high_performance = true;
+            options.adaptive_media = o.adaptive_media;
         }
         QualityPreset::Balanced | QualityPreset::LowBandwidth => {}
     }
@@ -316,6 +336,22 @@ async fn run_session(
     listener.on_event(SessionEventFfi::State {
         state: SessionStateFfi::Streaming,
     });
+
+    // Adaptive media: prepare the 0x1c offer; it goes out when the Mac
+    // announces its media ports (0x3f2 message 1).
+    if opts.adaptive_media {
+        let sizes = vec![(
+            session.framebuffer.width() as u16,
+            session.framebuffer.height() as u16,
+        )];
+        if let Err(e) = session.start_media(sizes).await {
+            listener.on_event(SessionEventFfi::Error {
+                message: format!("adaptive media: {e}"),
+            });
+        }
+    }
+    let mut media: Option<drp_session::media_session::MediaSession> = None;
+    let mut media_started = false;
 
     loop {
         // Drain queued commands without blocking the message loop.
@@ -397,6 +433,72 @@ async fn run_session(
                     state: SessionStateFfi::Closed,
                 });
                 return;
+            }
+        }
+
+        // Start the UDP media receivers once the Mac named its ports and the
+        // offer has keys.
+        if opts.adaptive_media
+            && !media_started
+            && let (Some(ports), Some(keys), Some(route)) = (
+                session.media_ports,
+                session.media_keys(),
+                session.media_route(&opts.host),
+            )
+        {
+            media_started = true;
+            match drp_session::media_session::MediaSession::start(
+                drp_session::media_session::MediaSessionConfig {
+                    audio_port: ports.audio,
+                    video_port: ports.video,
+                    audio_local_port: None,
+                    video_local_port: None,
+                    audio_keys: keys.audio_keys,
+                    video_keys: keys.video_keys,
+                    route,
+                },
+            )
+            .await
+            {
+                Ok(m) => media = Some(m),
+                Err(e) => listener.on_event(SessionEventFfi::Error {
+                    message: format!("media receivers: {e}"),
+                }),
+            }
+        }
+
+        // Drain media events into FFI events.
+        if let Some(m) = &media {
+            for ev in m.drain_events() {
+                match ev {
+                    drp_session::media_session::MediaEvent::VideoAccessUnit {
+                        nals,
+                        timestamp,
+                        ssrc,
+                        irap,
+                        ..
+                    } => {
+                        let data = drp_protocol::media::length_prefix(&nals);
+                        listener.on_event(SessionEventFfi::VideoAccessUnit {
+                            data,
+                            timestamp,
+                            ssrc,
+                            is_keyframe: irap,
+                        });
+                    }
+                    drp_session::media_session::MediaEvent::AudioFrame {
+                        data,
+                        timestamp,
+                        ssrc,
+                    } => listener.on_event(SessionEventFfi::AudioFrame {
+                        data,
+                        timestamp,
+                        ssrc,
+                    }),
+                    drp_session::media_session::MediaEvent::Error(message) => {
+                        listener.on_event(SessionEventFfi::Error { message })
+                    }
+                }
             }
         }
 

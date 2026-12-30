@@ -25,4 +25,5 @@ tokio.workspace = true
 flate2.workspace = true
 md-5.workspace = true
 num-bigint.workspace = true
+socket2.workspace = true
 tempfile = "3"

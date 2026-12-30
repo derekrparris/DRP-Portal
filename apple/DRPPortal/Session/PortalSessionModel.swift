@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import CoreVideo
 import DRPFFI
 import Foundation
 import Observation
@@ -34,6 +35,16 @@ final class PortalSessionModel {
     @ObservationIgnored nonisolated(unsafe) var pendingTiles: [TileUpdateFfi] = []
     @ObservationIgnored nonisolated(unsafe) var onTiles: (() -> Void)?
 
+    /// Adaptive media: the HEVC decoder and the latest decoded video frame
+    /// (consumed by the renderer), plus the AAC-ELD decoder.
+    let videoDecoder = HEVCDecoder()
+    let audioDecoder = AACELDDecoder()
+    @ObservationIgnored nonisolated(unsafe) var pendingVideoFrame: CVPixelBuffer?
+    @ObservationIgnored nonisolated(unsafe) var onVideoFrame: (() -> Void)?
+    private(set) var videoFramesDecoded = 0
+    private(set) var videoAccessUnits = 0
+    private(set) var audioFrames = 0
+
     private var session: PortalSession?
     private var listener: Listener?
 
@@ -63,8 +74,16 @@ final class PortalSessionModel {
             password: password,
             authMode: Self.authMode(host.authMode),
             transport: Self.transport(host.transport),
-            quality: Self.quality(host.quality)
+            quality: Self.quality(host.quality),
+            adaptiveMedia: host.quality == .highPerformance
         )
+        // Decoded HEVC frames go straight to the renderer.
+        videoDecoder.onFrame = { [weak self] pixelBuffer, _ in
+            guard let self else { return }
+            self.pendingVideoFrame = pixelBuffer
+            self.videoFramesDecoded += 1
+            self.onVideoFrame?()
+        }
         let listener = Listener { [weak self] event in
             Task { @MainActor in self?.handle(event) }
         }
@@ -76,6 +95,8 @@ final class PortalSessionModel {
         session?.disconnect()
         session = nil
         listener = nil
+        videoDecoder.invalidate()
+        audioDecoder.invalidate()
         phase = .closed
     }
 
@@ -139,6 +160,12 @@ final class PortalSessionModel {
         case .cursor(let cursor):
             self.cursor = cursor
             onCursor?()
+        case .videoAccessUnit(let data, let timestamp, _, let isKeyframe):
+            videoAccessUnits += 1
+            videoDecoder.decode(data: data, timestamp: timestamp, isKeyframe: isKeyframe)
+        case .audioFrame(let data, _, _):
+            audioFrames += 1
+            audioDecoder.decode(data: data)
         case .bell, .clipboard:
             break
         case .error(let message):

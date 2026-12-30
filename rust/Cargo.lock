@@ -484,6 +484,7 @@ dependencies = [
  "log",
  "md-5",
  "num-bigint",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",

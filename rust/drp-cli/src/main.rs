@@ -32,6 +32,7 @@ struct Args {
     out: Option<String>,
     auth: AuthPreference,
     high_performance: bool,
+    adaptive_media: bool,
     resize: Option<(u16, u16)>,
     clipboard: Option<String>,
     tailscale: bool,
@@ -46,7 +47,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: drp <probe|capture|bench|record> <host> [--port N] [--user U] [--password P]\n\
          \x20            [--frames N] [--out FILE] [--auth auto|account|vnc]\n\
-         \x20            [--high-performance] [--resize WxH] [--clipboard TEXT]\n\
+         \x20            [--high-performance] [--adaptive-media] [--resize WxH]\n\
+         \x20            [--clipboard TEXT]\n\
          \x20            [--tailscale] [--ts-state DIR] [--ts-hostname NAME]\n\
          \x20            [--ts-authkey KEY] [--ts-control-url URL] [--ts-login-timeout SECS]"
     );
@@ -67,6 +69,7 @@ fn parse_args() -> Args {
         out: None,
         auth: AuthPreference::Auto,
         high_performance: false,
+        adaptive_media: false,
         resize: None,
         clipboard: None,
         tailscale: false,
@@ -85,6 +88,7 @@ fn parse_args() -> Args {
             "--frames" => args.frames = value().parse().unwrap_or_else(|_| usage()),
             "--out" => args.out = Some(value()),
             "--high-performance" => args.high_performance = true,
+            "--adaptive-media" => args.adaptive_media = true,
             "--resize" => {
                 let v = value();
                 let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
@@ -137,6 +141,10 @@ fn options_from(args: &Args) -> ConnectOptions {
     };
     if args.high_performance {
         options.high_performance = true;
+    }
+    if args.adaptive_media {
+        options.high_performance = true;
+        options.adaptive_media = true;
     }
     options
 }
@@ -352,22 +360,122 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Adaptive media: prepare the 0x1c offer; it goes out when the Mac names
+    // its media ports (0x3f2 message 1). The UDP receivers start as soon as the
+    // ports are known.
+    if args.adaptive_media {
+        let sizes = vec![(
+            session.framebuffer.width() as u16,
+            session.framebuffer.height() as u16,
+        )];
+        if let Err(e) = session.start_media(sizes).await {
+            eprintln!("adaptive media: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("media:          adaptive media requested (0x1c offer on ports)");
+    }
+    let mut media: Option<drp_session::media_session::MediaSession> = None;
+    let mut media_started = false;
+    let mut video_units = 0usize;
+    let mut audio_frames = 0usize;
+    let mut keyframes = 0usize;
+    let mut media_errors = 0usize;
+
     let start = Instant::now();
     let mut frames = 0usize;
     while frames < args.frames {
-        match session.poll_once().await {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => {
-                eprintln!("session error: {e}");
-                return ExitCode::FAILURE;
+        if args.adaptive_media {
+            // Media events arrive on UDP; poll the RFB socket with a short
+            // timeout so the loop keeps draining media events.
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                session.next_message_type(),
+            )
+            .await
+            {
+                Err(_) => {}
+                Ok(Ok(Some(msg_type))) => match session.handle_message(msg_type).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        eprintln!("session error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    eprintln!("session error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            match session.poll_once().await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("session error: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
-        if session
+        if args.adaptive_media
+            && !media_started
+            && let (Some(ports), Some(keys), Some(route)) = (
+                session.media_ports,
+                session.media_keys(),
+                session.media_route(&args.host),
+            )
+        {
+            media_started = true;
+            println!(
+                "media:          ports audio={} video={}",
+                ports.audio, ports.video
+            );
+            match drp_session::media_session::MediaSession::start(
+                drp_session::media_session::MediaSessionConfig {
+                    audio_port: ports.audio,
+                    video_port: ports.video,
+                    audio_local_port: None,
+                    video_local_port: None,
+                    audio_keys: keys.audio_keys,
+                    video_keys: keys.video_keys,
+                    route,
+                },
+            )
+            .await
+            {
+                Ok(m) => media = Some(m),
+                Err(e) => eprintln!("media receivers: {e}"),
+            }
+        }
+        if let Some(m) = &media {
+            for ev in m.drain_events() {
+                match ev {
+                    drp_session::media_session::MediaEvent::VideoAccessUnit { irap, .. } => {
+                        video_units += 1;
+                        if irap {
+                            keyframes += 1;
+                        }
+                        // With the media stream preferred the Mac sends no
+                        // pixel rectangles; a decoded video access unit is the
+                        // frame.
+                        frames += 1;
+                    }
+                    drp_session::media_session::MediaEvent::AudioFrame { .. } => {
+                        audio_frames += 1;
+                    }
+                    drp_session::media_session::MediaEvent::Error(e) => {
+                        media_errors += 1;
+                        eprintln!("media error: {e}");
+                    }
+                }
+            }
+        }
+        let saw_frame = session
             .take_events()
             .iter()
-            .any(|e| matches!(e, SessionEvent::Frame))
-        {
+            .any(|e| matches!(e, SessionEvent::Frame));
+        if !args.adaptive_media && saw_frame {
             frames += 1;
             if frames == 1 {
                 if let Some((w, h)) = args.resize {
@@ -406,6 +514,12 @@ async fn main() -> ExitCode {
         }
     }
     let elapsed = start.elapsed();
+
+    if args.adaptive_media {
+        println!(
+            "media:          video access units={video_units} (keyframes={keyframes}) audio frames={audio_frames} errors={media_errors}"
+        );
+    }
 
     print_frame_stats(&session.framebuffer);
     if let Some(path) = &args.out {
