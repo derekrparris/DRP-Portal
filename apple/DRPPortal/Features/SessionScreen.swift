@@ -86,9 +86,11 @@ struct SessionScreen: View {
             Button {
                 model.requestRefresh()
             } label: { Image(systemName: "arrow.clockwise") }
+                .accessibilityLabel("Refresh screen")
             Button {
                 model.disconnect()
             } label: { Image(systemName: "xmark.circle.fill") }
+                .accessibilityLabel("Disconnect")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
