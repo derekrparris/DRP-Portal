@@ -6,10 +6,14 @@ import UIKit
 ///
 /// Gesture map:
 /// - tap: left click
+/// - double tap: double click
 /// - drag: left-button drag
 /// - two-finger tap: right click
 /// - two-finger drag: scroll wheel
 /// - long press then drag: click-and-drag (same as drag, but starts after hold)
+/// - pinch: Apple `0x17` Magnify, High Performance only
+/// - rotate: Apple `0x17` Rotate, High Performance only
+/// - three-finger tap: Apple `0x17` Look Up, High Performance only
 struct RemoteInputView: UIViewRepresentable {
     let model: PortalSessionModel
 
@@ -47,21 +51,46 @@ struct RemoteInputView: UIViewRepresentable {
         scroll.maximumNumberOfTouches = 2
         view.addGestureRecognizer(scroll)
 
+        c.installGesturesIfNeeded(in: view)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.model = model
+        context.coordinator.installGesturesIfNeeded(in: uiView)
     }
 
     @MainActor
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var model: PortalSessionModel
         weak var view: UIView?
         private var leftDown = false
         private var lastScroll: CGPoint = .zero
+        private var lastPinchScale: CGFloat = 1
+        private var lastRotation: CGFloat = 0
+        private var gesturesInstalled = false
 
         init(model: PortalSessionModel) { self.model = model }
+
+        /// Install the Apple `0x17` gesture recognizers once the session
+        /// reports support. Plain RFB sessions never get them, so pinch and
+        /// rotate cannot compete with two-finger scrolling.
+        func installGesturesIfNeeded(in view: UIView) {
+            guard model.supportsGestures, !gesturesInstalled else { return }
+            gesturesInstalled = true
+
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            pinch.delegate = self
+            view.addGestureRecognizer(pinch)
+
+            let rotate = UIRotationGestureRecognizer(target: self, action: #selector(handleRotate(_:)))
+            rotate.delegate = self
+            view.addGestureRecognizer(rotate)
+
+            let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleLookUp(_:)))
+            threeFingerTap.numberOfTouchesRequired = 3
+            view.addGestureRecognizer(threeFingerTap)
+        }
 
         /// Map a point in view coordinates to framebuffer coordinates, honoring
         /// the aspect-fit transform the renderer applies.
@@ -139,6 +168,58 @@ struct RemoteInputView: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        /// Pinch and rotate are one two-finger motion; let both report.
+        /// Scrolling stays exclusive so a plain two-finger drag is not
+        /// misread as a tiny pinch.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            [gestureRecognizer, otherGestureRecognizer].allSatisfy {
+                $0 is UIPinchGestureRecognizer || $0 is UIRotationGestureRecognizer
+            }
+        }
+
+        /// Pinch → Apple `0x17` Magnify (kind 3).
+        @objc func handlePinch(_ g: UIPinchGestureRecognizer) {
+            guard model.supportsGestures,
+                  let phase = GestureMapping.phase(for: g.state),
+                  let (x, y) = remotePoint(g.location(in: view)) else { return }
+            let by = g.state == .began
+                ? 0
+                : GestureMapping.magnification(from: lastPinchScale, to: g.scale)
+            switch g.state {
+            case .ended, .cancelled, .failed:
+                lastPinchScale = 1
+            default:
+                lastPinchScale = g.scale
+            }
+            model.sendMagnify(by: by, x: x, y: y, phase: phase, mask: GestureMapping.defaultMask)
+        }
+
+        /// Rotate → Apple `0x17` Rotate (kind 5).
+        @objc func handleRotate(_ g: UIRotationGestureRecognizer) {
+            guard model.supportsGestures,
+                  let phase = GestureMapping.phase(for: g.state),
+                  let (x, y) = remotePoint(g.location(in: view)) else { return }
+            let delta = g.state == .began ? 0 : g.rotation - lastRotation
+            switch g.state {
+            case .ended, .cancelled, .failed:
+                lastRotation = 0
+            default:
+                lastRotation = g.rotation
+            }
+            let degrees = GestureMapping.counterClockwiseDegrees(fromRadians: delta)
+            model.sendRotate(degrees: degrees, x: x, y: y, phase: phase, mask: GestureMapping.defaultMask)
+        }
+
+        /// Three-finger tap → Apple `0x17` Look Up (kind 7).
+        @objc func handleLookUp(_ g: UITapGestureRecognizer) {
+            guard model.supportsGestures,
+                  let (x, y) = remotePoint(g.location(in: view)) else { return }
+            model.sendLookUp(x: x, y: y)
         }
     }
 }

@@ -21,8 +21,9 @@ HEVC over RTP (Apple's DONL variant) and AAC-ELD depacketization, a UDP media
 session (direct or through tsnet's SOCKS5 UDP ASSOCIATE), and Swift
 VideoToolbox/AudioToolbox decoders. Phase 6 adds hardware-keyboard input
 (USB-HID → X11 keysym table, `pressesBegan`/`UIKeyCommand` capture, sticky
-modifier bar), background teardown with foreground reconnect, and the app's
-privacy manifest. See [`docs/plan.md`](docs/plan.md).
+modifier bar), background teardown with foreground reconnect, Apple `0x17`
+gesture events (pinch → Magnify, rotate → Rotate, three-finger tap → Look Up),
+and the app's privacy manifest. See [`docs/plan.md`](docs/plan.md).
 
 ## What it will do
 

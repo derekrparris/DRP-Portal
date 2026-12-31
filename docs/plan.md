@@ -255,8 +255,15 @@ licenses/attribution), "Test connection" probe (`drp-ffi::probe` + Add Host
 sheet), 1024×1024 opaque app icon, accessibility labels on the session
 toolbar, and CI fixes (validator SIGPIPE, cargo-deny on macOS, Swift 6
 concurrency errors on the CI Xcode).
-**Remaining:** trackpad gestures, external display, localization,
-export-compliance review, TestFlight.
+**Done (2026-12-31):** trackpad/touch gestures — Apple `0x17` GestureEvent
+builders for Magnify (kind 3, pinch), Rotate (kind 5, counter-clockwise
+degrees) and Look Up (kind 7) in `drp-protocol::apple`; session methods gated
+on the Mac's `0x17` capability (`Session::supports_gesture_events`);
+`SessionInfoFfi.supports_gestures` plus FFI commands; `GestureMapping` and
+`RemoteInputView` pinch / rotate / three-finger-tap recognizers (pinch and
+rotate recognize simultaneously); Settings footer documenting the gestures.
+**Remaining:** external display, localization, export-compliance review,
+TestFlight.
 
 ## 8. Testing & CI
 

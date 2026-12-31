@@ -21,6 +21,9 @@ final class PortalSessionModel {
     private(set) var desktopWidth: Int = 0
     private(set) var desktopHeight: Int = 0
     private(set) var authMethod: String = ""
+    /// True when the Mac accepts Apple `0x17` gesture events (High
+    /// Performance mode and the server's command bitmap lists `0x17`).
+    private(set) var supportsGestures = false
     private(set) var lastError: String?
     /// Latest remote cursor shape (hotspot + BGRA pixmap), or nil for the system cursor.
     @ObservationIgnored nonisolated(unsafe) var cursor: CursorUpdateFfi?
@@ -61,6 +64,7 @@ final class PortalSessionModel {
         disconnect()
         phase = .connecting
         lastError = nil
+        supportsGestures = false
 
         // A Tailscale-transport host needs the embedded node: start it if it
         // is not running yet (it begins the login flow and exposes AuthURL).
@@ -173,6 +177,22 @@ final class PortalSessionModel {
         session?.pointerClickEvent(buttons: buttons, x: x, y: y, clicks: clicks)
     }
 
+    /// Apple `0x17` Magnify (pinch) event; `by` is the magnification delta
+    /// since the previous event (`0.1` = ten percent larger).
+    func sendMagnify(by: Double, x: UInt16, y: UInt16, phase: UInt64, mask: UInt64) {
+        session?.magnifyEvent(by: by, x: x, y: y, phase: phase, mask: mask)
+    }
+
+    /// Apple `0x17` Rotate event; `degrees` is positive counter-clockwise.
+    func sendRotate(degrees: Double, x: UInt16, y: UInt16, phase: UInt64, mask: UInt64) {
+        session?.rotateEvent(degrees: degrees, x: x, y: y, phase: phase, mask: mask)
+    }
+
+    /// Apple `0x17` Look Up event.
+    func sendLookUp(x: UInt16, y: UInt16) {
+        session?.lookUpEvent(x: x, y: y)
+    }
+
     /// Ask the server to resize the virtual display (High Performance only).
     func requestResize(width: UInt16, height: UInt16) {
         session?.requestResize(width: width, height: height)
@@ -204,6 +224,7 @@ final class PortalSessionModel {
             desktopWidth = Int(info.width)
             desktopHeight = Int(info.height)
             authMethod = info.authMethod
+            supportsGestures = info.supportsGestures
         case .tiles(let tiles, let width, let height):
             desktopWidth = Int(width)
             desktopHeight = Int(height)

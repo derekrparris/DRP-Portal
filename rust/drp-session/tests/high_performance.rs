@@ -125,6 +125,12 @@ enum Mode {
     /// After the first update: read the client's fallback_to_framebuffer
     /// messages (SetEncodings without the media stream, SetPixelFormat, 0x09, 0x03).
     Fallback,
+    /// After the first update: read magnify, rotate and Look Up gesture events
+    /// sent as Apple `0x17` GestureEvent records.
+    Gestures,
+    /// The ServerInit command bitmap does not list `0x17`: after the first
+    /// update nothing may arrive before the client disconnects.
+    NoGestures,
 }
 
 /// Start a mock Apple 003.889 High Performance server.
@@ -197,7 +203,12 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
         let mut raw_name = Vec::new();
         raw_name.extend_from_slice(&[0u8, 0]);
         raw_name.extend_from_slice(&0x52u32.to_be_bytes());
-        raw_name.extend_from_slice(&[0xbf, 0xf6, 0xe7, 0x2f, 0xec]);
+        if matches!(mode, Mode::NoGestures) {
+            // Clear bit 0x17 (byte 2, bit 0x01).
+            raw_name.extend_from_slice(&[0xbf, 0xf6, 0xe6, 0x2f, 0xec]);
+        } else {
+            raw_name.extend_from_slice(&[0xbf, 0xf6, 0xe7, 0x2f, 0xec]);
+        }
         raw_name.extend_from_slice(&[0u8; 11]);
         raw_name.extend_from_slice(b"Mock High Performance Mac");
         w.u32_bytes(&raw_name);
@@ -563,7 +574,57 @@ fn spawn_hp_server_with(mode: Mode) -> MockHpServer {
             }
         }
 
+        if let Mode::Gestures = mode {
+            // 12. Three Apple 0x17 GestureEvent records: magnify, rotate, Look Up.
+            let magnify = read_record(&mut sock, &mut layer);
+            assert_eq!(magnify.len(), 36, "magnify record length");
+            assert_eq!(&magnify[0..4], &[0x17, 0x00, 0x00, 32]);
+            assert_eq!(&magnify[4..8], &[0x00, 2, 0x00, 3], "version 2, kind 3");
+            assert_eq!(
+                f64::from_bits(u64::from_be_bytes(magnify[8..16].try_into().unwrap())),
+                0.1
+            );
+            assert_eq!(&magnify[16..20], &[0x00, 0x64, 0x00, 0xc8]);
+            assert_eq!(
+                u64::from_be_bytes(magnify[20..28].try_into().unwrap()),
+                drp_protocol::apple::gesture_phase::BEGAN
+            );
+            assert_eq!(
+                u64::from_be_bytes(magnify[28..36].try_into().unwrap()),
+                drp_protocol::apple::GESTURE_MASK_DEFAULT
+            );
+
+            let rotate = read_record(&mut sock, &mut layer);
+            assert_eq!(rotate.len(), 36, "rotate record length");
+            assert_eq!(&rotate[0..4], &[0x17, 0x00, 0x00, 32]);
+            assert_eq!(&rotate[4..8], &[0x00, 2, 0x00, 5], "version 2, kind 5");
+            assert_eq!(
+                f64::from_bits(u64::from_be_bytes(rotate[8..16].try_into().unwrap())),
+                45.0
+            );
+            assert_eq!(
+                u64::from_be_bytes(rotate[20..28].try_into().unwrap()),
+                drp_protocol::apple::gesture_phase::CHANGED
+            );
+
+            let look_up = read_record(&mut sock, &mut layer);
+            assert_eq!(look_up.len(), 12, "Look Up record length");
+            assert_eq!(
+                look_up,
+                vec![
+                    0x17, 0x00, 0x00, 8, 0x00, 1, 0x00, 7, 0x00, 0x64, 0x00, 0xc8
+                ]
+            );
+        }
+
         // 13. Wait for the client to disconnect (it closes after the frame).
+        if let Mode::NoGestures = mode {
+            sock.set_read_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            assert_eq!(n, 0, "no gesture bytes may be sent when 0x17 is not listed");
+        }
         let mut drain = [0u8; 64];
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = sock.read(&mut drain);
@@ -636,6 +697,73 @@ async fn high_performance_session_activates_record_layer_and_decodes_apple_rects
     let _ = session.disconnect().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = srv.handle.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gesture_events_send_as_apple_0x17_records() {
+    let srv = spawn_hp_server_with(Mode::Gestures);
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        credentials: Credentials {
+            username: "derek".into(),
+            password: "hunter2".into(),
+        },
+        auth_preference: AuthPreference::Account,
+        transport: TransportKind::Tcp,
+        high_performance: true,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    assert!(session.is_high_performance());
+    // The mock ServerInit's command bitmap (bf f6 e7 2f ec …) lists 0x17.
+    assert!(session.supports_gesture_events());
+
+    // Wait for the first frame before sending input.
+    let mut got_frame = false;
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        if session
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Frame))
+        {
+            got_frame = true;
+            break;
+        }
+    }
+    assert!(got_frame, "expected the first frame");
+
+    session
+        .magnify_event(
+            0.1,
+            100,
+            200,
+            drp_protocol::apple::gesture_phase::BEGAN,
+            drp_protocol::apple::GESTURE_MASK_DEFAULT,
+        )
+        .await
+        .expect("magnify");
+    session
+        .rotate_event(
+            45.0,
+            100,
+            200,
+            drp_protocol::apple::gesture_phase::CHANGED,
+            drp_protocol::apple::GESTURE_MASK_DEFAULT,
+        )
+        .await
+        .expect("rotate");
+    session.look_up_event(100, 200).await.expect("look up");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    srv.handle.join().expect("server thread");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -872,4 +1000,69 @@ async fn fallback_to_framebuffer_reprefers_rfb_encodings() {
     let _ = session.disconnect().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = srv.handle.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gesture_events_are_ignored_when_the_mac_does_not_list_0x17() {
+    let srv = spawn_hp_server_with(Mode::NoGestures);
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        credentials: Credentials {
+            username: "derek".into(),
+            password: "hunter2".into(),
+        },
+        auth_preference: AuthPreference::Account,
+        transport: TransportKind::Tcp,
+        high_performance: true,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    assert!(session.is_high_performance());
+    assert!(!session.supports_gesture_events());
+
+    for _ in 0..20 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        if session
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Frame))
+        {
+            break;
+        }
+    }
+
+    session
+        .magnify_event(
+            0.1,
+            100,
+            200,
+            drp_protocol::apple::gesture_phase::BEGAN,
+            drp_protocol::apple::GESTURE_MASK_DEFAULT,
+        )
+        .await
+        .expect("magnify is a no-op");
+    session
+        .rotate_event(
+            45.0,
+            100,
+            200,
+            drp_protocol::apple::gesture_phase::CHANGED,
+            drp_protocol::apple::GESTURE_MASK_DEFAULT,
+        )
+        .await
+        .expect("rotate is a no-op");
+    session
+        .look_up_event(100, 200)
+        .await
+        .expect("look up is a no-op");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    srv.handle.join().expect("server thread");
 }

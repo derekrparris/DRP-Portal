@@ -21,6 +21,7 @@ pub mod c2s {
     pub const ENCRYPTED_INPUT_EVENT: u8 = 0x10;
     pub const SET_ENCRYPTION: u8 = 0x12;
     pub const AUTO_PASTEBOARD: u8 = 0x15;
+    pub const GESTURE_EVENT: u8 = 0x17;
     pub const SET_KEYBOARD_INPUT_SOURCE: u8 = 0x1a;
     pub const MEDIA_STREAM_OPTIONS: u8 = 0x1c;
     pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
@@ -32,6 +33,34 @@ pub mod s2c {
     pub const MISC_STATUS: u8 = 0x14;
     pub const CLIPBOARD_SEND: u8 = 0x1f;
 }
+
+/// `0x17` GestureEvent kinds. Every message is `u8 0x17 || u8 0 || u16
+/// rest_len || u16 version || u16 kind || fields`, where `rest_len` counts the
+/// bytes after itself (version + kind + fields).
+pub mod gesture_kind {
+    pub const SERIES_BEGIN: u16 = 1;
+    pub const SERIES_END: u16 = 2;
+    pub const MAGNIFY: u16 = 3;
+    pub const SMART_MAGNIFY: u16 = 4;
+    pub const ROTATE: u16 = 5;
+    pub const PAGE_SWIPE: u16 = 6;
+    pub const LOOK_UP: u16 = 7;
+    pub const SCROLL: u16 = 8;
+    pub const SCROLL_WHEEL: u16 = 11;
+}
+
+/// `0x17` GestureEvent phase bits (the IOHID phase values the Mac posts as
+/// AppKit's `NSEvent.phase`).
+pub mod gesture_phase {
+    pub const BEGAN: u64 = 1;
+    pub const CHANGED: u64 = 2;
+    pub const ENDED: u64 = 4;
+    pub const CANCELLED: u64 = 8;
+    pub const MAY_BEGIN: u64 = 128;
+}
+
+/// The `mask` field Apple's viewer sends with phase-carrying gesture events.
+pub const GESTURE_MASK_DEFAULT: u64 = 4;
 
 /// `0x21` ViewerInfo capability bitmap bits (MSB-first in the 32-byte bitmap).
 ///
@@ -418,6 +447,53 @@ pub fn set_display_configuration(displays: &[DisplayDescriptor]) -> Vec<u8> {
     w.into_vec()
 }
 
+/// Build a `0x17` GestureEvent: type, zero flags, the length of the rest,
+/// version, kind and the kind's fields.
+fn gesture_event(version: u16, kind: u16, fields: &[u8]) -> Vec<u8> {
+    let rest_len = 2 + 2 + fields.len();
+    let mut w = Writer::with_capacity(4 + rest_len);
+    w.u8(c2s::GESTURE_EVENT)
+        .u8(0)
+        .u16(rest_len as u16)
+        .u16(version)
+        .u16(kind)
+        .bytes(fields);
+    w.into_vec()
+}
+
+/// `0x17` GestureEvent kind 3 (Magnify, i.e. pinch).
+///
+/// Wire form: `17 00 || u16 32 || u16 version=2 || u16 kind=3 || f64 by ||
+/// u16 x || u16 y || u64 phase || u64 mask`. `by` is AppKit's magnification
+/// delta since the previous event: `0.1` = ten percent larger, negative =
+/// smaller.
+pub fn magnify_event(by: f64, x: u16, y: u16, phase: u64, mask: u64) -> Vec<u8> {
+    let mut fields = Writer::with_capacity(28);
+    fields.f64(by).u16(x).u16(y).u64(phase).u64(mask);
+    gesture_event(2, gesture_kind::MAGNIFY, fields.as_slice())
+}
+
+/// `0x17` GestureEvent kind 5 (Rotate).
+///
+/// Wire form: `17 00 || u16 32 || u16 version=2 || u16 kind=5 || f64 degrees
+/// || u16 x || u16 y || u64 phase || u64 mask`. `degrees` is positive
+/// counter-clockwise (AppKit's convention), the opposite of UIKit's rotation.
+pub fn rotate_event(degrees: f64, x: u16, y: u16, phase: u64, mask: u64) -> Vec<u8> {
+    let mut fields = Writer::with_capacity(28);
+    fields.f64(degrees).u16(x).u16(y).u64(phase).u64(mask);
+    gesture_event(2, gesture_kind::ROTATE, fields.as_slice())
+}
+
+/// `0x17` GestureEvent kind 7 (Look Up).
+///
+/// Wire form: `17 00 || u16 8 || u16 version=1 || u16 kind=7 || u16 x ||
+/// u16 y`.
+pub fn look_up_event(x: u16, y: u16) -> Vec<u8> {
+    let mut fields = Writer::with_capacity(4);
+    fields.u16(x).u16(y);
+    gesture_event(1, gesture_kind::LOOK_UP, fields.as_slice())
+}
+
 /// Build a `0x10` EncryptedInputEvent carrying a pointer button event with a
 /// click count.
 ///
@@ -744,5 +820,58 @@ mod tests {
         let msg = set_display_configuration(&[d1, d2]);
         assert_eq!(msg.len(), 4 + 4 + 4 + 2 * (0x9c + 0x1c));
         assert_eq!(u16::from_be_bytes([msg[6], msg[7]]), 2);
+    }
+
+    #[test]
+    fn magnify_event_layout() {
+        let msg = magnify_event(
+            0.1,
+            0x0102,
+            0x0304,
+            gesture_phase::BEGAN,
+            GESTURE_MASK_DEFAULT,
+        );
+        assert_eq!(msg.len(), 36);
+        assert_eq!(&msg[0..4], &[0x17, 0x00, 0x00, 32]);
+        assert_eq!(&msg[4..8], &[0x00, 2, 0x00, 3]);
+        assert_eq!(
+            f64::from_bits(u64::from_be_bytes(msg[8..16].try_into().unwrap())),
+            0.1
+        );
+        assert_eq!(&msg[16..20], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(
+            u64::from_be_bytes(msg[20..28].try_into().unwrap()),
+            gesture_phase::BEGAN
+        );
+        assert_eq!(u64::from_be_bytes(msg[28..36].try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn rotate_event_layout() {
+        let msg = rotate_event(-90.0, 10, 20, gesture_phase::CHANGED, GESTURE_MASK_DEFAULT);
+        assert_eq!(msg.len(), 36);
+        assert_eq!(&msg[0..4], &[0x17, 0x00, 0x00, 32]);
+        assert_eq!(&msg[4..8], &[0x00, 2, 0x00, 5]);
+        assert_eq!(
+            f64::from_bits(u64::from_be_bytes(msg[8..16].try_into().unwrap())),
+            -90.0
+        );
+        assert_eq!(&msg[16..20], &[0, 10, 0, 20]);
+        assert_eq!(
+            u64::from_be_bytes(msg[20..28].try_into().unwrap()),
+            gesture_phase::CHANGED
+        );
+        assert_eq!(u64::from_be_bytes(msg[28..36].try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn look_up_event_layout() {
+        let msg = look_up_event(0x1234, 0x5678);
+        assert_eq!(
+            msg,
+            vec![
+                0x17, 0x00, 0x00, 8, 0x00, 1, 0x00, 7, 0x12, 0x34, 0x56, 0x78
+            ]
+        );
     }
 }

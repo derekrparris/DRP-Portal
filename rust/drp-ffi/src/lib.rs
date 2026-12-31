@@ -93,6 +93,9 @@ pub struct SessionInfoFfi {
     pub desktop_name: String,
     pub width: u16,
     pub height: u16,
+    /// True when the Mac accepts Apple `0x17` gesture events (pinch, rotate,
+    /// Look Up).
+    pub supports_gestures: bool,
 }
 
 /// A dirty-tile update ready for the renderer.
@@ -183,6 +186,24 @@ enum Command {
         y: u16,
         clicks: u8,
     },
+    Magnify {
+        by: f64,
+        x: u16,
+        y: u16,
+        phase: u64,
+        mask: u64,
+    },
+    Rotate {
+        degrees: f64,
+        x: u16,
+        y: u16,
+        phase: u64,
+        mask: u64,
+    },
+    LookUp {
+        x: u16,
+        y: u16,
+    },
     CutText(String),
     Refresh,
     Resize {
@@ -234,6 +255,39 @@ impl PortalSession {
             y,
             clicks,
         });
+    }
+
+    /// Apple `0x17` Magnify (pinch) gesture event at framebuffer position
+    /// `(x, y)`: `by` is the magnification delta since the previous event
+    /// (`0.1` = ten percent larger). Ignored when the server does not accept
+    /// gesture events.
+    pub fn magnify_event(&self, by: f64, x: u16, y: u16, phase: u64, mask: u64) {
+        let _ = self.commands.send(Command::Magnify {
+            by,
+            x,
+            y,
+            phase,
+            mask,
+        });
+    }
+
+    /// Apple `0x17` Rotate gesture event: `degrees` is positive
+    /// counter-clockwise. Ignored when the server does not accept gesture
+    /// events.
+    pub fn rotate_event(&self, degrees: f64, x: u16, y: u16, phase: u64, mask: u64) {
+        let _ = self.commands.send(Command::Rotate {
+            degrees,
+            x,
+            y,
+            phase,
+            mask,
+        });
+    }
+
+    /// Apple `0x17` Look Up gesture event at framebuffer position `(x, y)`.
+    /// Ignored when the server does not accept gesture events.
+    pub fn look_up_event(&self, x: u16, y: u16) {
+        let _ = self.commands.send(Command::LookUp { x, y });
     }
 
     /// Request an in-band resize in High Performance mode.
@@ -330,6 +384,7 @@ async fn run_session(
                 desktop_name: info.server.name.clone(),
                 width: info.server.width,
                 height: info.server.height,
+                supports_gestures: session.supports_gesture_events(),
             },
         });
     }
@@ -370,6 +425,27 @@ async fn run_session(
                     clicks,
                 } => {
                     let _ = session.pointer_click_event(buttons, x, y, clicks).await;
+                }
+                Command::Magnify {
+                    by,
+                    x,
+                    y,
+                    phase,
+                    mask,
+                } => {
+                    let _ = session.magnify_event(by, x, y, phase, mask).await;
+                }
+                Command::Rotate {
+                    degrees,
+                    x,
+                    y,
+                    phase,
+                    mask,
+                } => {
+                    let _ = session.rotate_event(degrees, x, y, phase, mask).await;
+                }
+                Command::LookUp { x, y } => {
+                    let _ = session.look_up_event(x, y).await;
                 }
                 Command::Resize { width, height } => {
                     let _ = session.request_resize(width, height).await;
@@ -579,6 +655,7 @@ pub fn probe(options: ConnectOptionsFfi) -> Result<SessionInfoFfi, ProbeError> {
             .map_err(|e| ProbeError::Failed {
                 message: e.to_string(),
             })?;
+        let supports_gestures = session.supports_gesture_events();
         let info = session
             .info
             .as_ref()
@@ -588,6 +665,7 @@ pub fn probe(options: ConnectOptionsFfi) -> Result<SessionInfoFfi, ProbeError> {
                 desktop_name: info.server.name.clone(),
                 width: info.server.width,
                 height: info.server.height,
+                supports_gestures,
             })
             .ok_or_else(|| ProbeError::Failed {
                 message: "server sent no ServerInit".into(),

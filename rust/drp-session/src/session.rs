@@ -318,6 +318,17 @@ impl Session {
         self.high_performance
     }
 
+    /// True when Apple `0x17` GestureEvent messages can be sent: High
+    /// Performance is active and the Mac's ServerInit command bitmap lists
+    /// `0x17`. Apple's viewer sends gesture events only to a Mac that lists it.
+    pub fn supports_gesture_events(&self) -> bool {
+        self.high_performance
+            && self.info.as_ref().is_some_and(|info| {
+                info.server
+                    .supports_client_message(apple::c2s::GESTURE_EVENT)
+            })
+    }
+
     /// The current record-layer content key (for tests and diagnostics).
     pub fn content_key_for_test(&self) -> Option<[u8; BLOCK]> {
         self.content_key
@@ -1379,6 +1390,50 @@ impl Session {
             }
         }
         self.pointer_event(buttons, x, y).await
+    }
+
+    /// Apple `0x17` GestureEvent kind 3 (Magnify / pinch): `by` is the
+    /// magnification delta since the previous event (`0.1` = ten percent
+    /// larger). Ignored when the Mac does not accept gesture events.
+    pub async fn magnify_event(
+        &mut self,
+        by: f64,
+        x: u16,
+        y: u16,
+        phase: u64,
+        mask: u64,
+    ) -> Result<(), SessionError> {
+        if !self.supports_gesture_events() {
+            return Ok(());
+        }
+        self.write_all(&apple::magnify_event(by, x, y, phase, mask))
+            .await
+    }
+
+    /// Apple `0x17` GestureEvent kind 5 (Rotate): `degrees` is positive
+    /// counter-clockwise. Ignored when the Mac does not accept gesture events.
+    pub async fn rotate_event(
+        &mut self,
+        degrees: f64,
+        x: u16,
+        y: u16,
+        phase: u64,
+        mask: u64,
+    ) -> Result<(), SessionError> {
+        if !self.supports_gesture_events() {
+            return Ok(());
+        }
+        self.write_all(&apple::rotate_event(degrees, x, y, phase, mask))
+            .await
+    }
+
+    /// Apple `0x17` GestureEvent kind 7 (Look Up). Ignored when the Mac does
+    /// not accept gesture events.
+    pub async fn look_up_event(&mut self, x: u16, y: u16) -> Result<(), SessionError> {
+        if !self.supports_gesture_events() {
+            return Ok(());
+        }
+        self.write_all(&apple::look_up_event(x, y)).await
     }
 
     pub async fn client_cut_text(&mut self, text: &str) -> Result<(), SessionError> {

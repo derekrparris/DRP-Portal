@@ -68,6 +68,8 @@ fn probe_returns_server_info() {
     assert_eq!(info.width, 4);
     assert_eq!(info.height, 4);
     assert_eq!(info.auth_method, "vnc-auth");
+    // Plain RFB 3.8 does not accept Apple 0x17 gesture events.
+    assert!(!info.supports_gestures);
     handle.join().unwrap();
 }
 

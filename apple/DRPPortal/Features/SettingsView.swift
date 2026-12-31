@@ -13,8 +13,12 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Input") {
+                Section {
                     Toggle("Natural scrolling", isOn: $settings.naturalScrolling)
+                } header: {
+                    Text("Input")
+                } footer: {
+                    Text("In High Performance sessions: pinch to zoom, rotate to turn, and tap with three fingers to Look Up.")
                 }
 
                 Section("Tailscale") {
