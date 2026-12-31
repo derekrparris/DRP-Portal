@@ -114,8 +114,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         #include <metal_stdlib>
         using namespace metal;
         struct VOut { float4 pos [[position]]; float2 uv; };
-        vertex VOut vmain(uint vid [[vertex_id]]) {
-            float2 p[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };
+        vertex VOut vmain(uint vid [[vertex_id]],
+                          constant float4 &rect [[buffer(0)]]) {
+            // rect = (x0, y0, x1, y1) in clip space
+            float2 p[4] = { float2(rect.x, rect.y), float2(rect.z, rect.y),
+                             float2(rect.x, rect.w), float2(rect.z, rect.w) };
             float2 t[4] = { float2(0,1), float2(1,1), float2(0,0), float2(1,0) };
             VOut o; o.pos = float4(p[vid], 0, 1); o.uv = t[vid]; return o;
         }
@@ -129,7 +132,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // rect = (x0, y0, x1, y1) in clip space
             float2 p[4] = { float2(rect.x, rect.w), float2(rect.z, rect.w),
                              float2(rect.x, rect.y), float2(rect.z, rect.y) };
-            float2 t[4] = { float2(0,1), float2(1,1), float2(0,0), float2(1,0) };
+            float2 t[4] = { float2(0,0), float2(1,0), float2(0,1), float2(1,1) };
             CursorOut o; o.pos = float4(p[vid], 0, 1); o.uv = t[vid]; return o;
         }
         fragment float4 fcursor(CursorOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
@@ -188,34 +191,40 @@ final class Renderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         guard let model else { return }
 
+        let modelWidth = model.desktopWidth
+        let modelHeight = model.desktopHeight
+        var contentSize = CGSize(width: modelWidth, height: modelHeight)
+
         // A decoded media-stream frame (BGRA) replaces the framebuffer picture.
         lock.lock()
         let videoFrame = pendingVideoFrame
         pendingVideoFrame = nil
         lock.unlock()
         if let videoFrame {
+            contentSize = CGSize(
+                width: CVPixelBufferGetWidth(videoFrame),
+                height: CVPixelBufferGetHeight(videoFrame)
+            )
             uploadVideoFrame(videoFrame)
-        }
+        } else {
+            ensureTexture(width: modelWidth, height: modelHeight)
 
-        let width = model.desktopWidth
-        let height = model.desktopHeight
-        ensureTexture(width: width, height: height)
-
-        // Upload dirty tiles.
-        lock.lock()
-        let tiles = pending
-        pending.removeAll(keepingCapacity: true)
-        lock.unlock()
-        if let texture, !tiles.isEmpty {
-            for tile in tiles {
-                let region = MTLRegionMake2D(Int(tile.x), Int(tile.y), Int(tile.width), Int(tile.height))
-                tile.bgra.withUnsafeBytes { raw in
-                    texture.replace(
-                        region: region,
-                        mipmapLevel: 0,
-                        withBytes: raw.baseAddress!,
-                        bytesPerRow: Int(tile.width) * 4
-                    )
+            // Upload dirty tiles.
+            lock.lock()
+            let tiles = pending
+            pending.removeAll(keepingCapacity: true)
+            lock.unlock()
+            if let texture, !tiles.isEmpty {
+                for tile in tiles {
+                    let region = MTLRegionMake2D(Int(tile.x), Int(tile.y), Int(tile.width), Int(tile.height))
+                    tile.bgra.withUnsafeBytes { raw in
+                        texture.replace(
+                            region: region,
+                            mipmapLevel: 0,
+                            withBytes: raw.baseAddress!,
+                            bytesPerRow: Int(tile.width) * 4
+                        )
+                    }
                 }
             }
         }
@@ -238,20 +247,32 @@ final class Renderer: NSObject, MTKViewDelegate {
         descriptor.colorAttachments[0].loadAction = .clear
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         encoder.setRenderPipelineState(pipeline)
+        var clip = AspectFit.clipRect(container: view.drawableSize, content: contentSize)
+        encoder.setVertexBytes(&clip, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        // Draw the remote cursor shape at the last pointer position.
-        if let cursorPipeline, let cursorTexture, width > 0, height > 0,
-           cursorWidth > 0, cursorHeight > 0 {
-            let x0 = (CGFloat(model.pointerX) - cursorHotspot.x) / CGFloat(width)
-            let y0 = (CGFloat(model.pointerY) - cursorHotspot.y) / CGFloat(height)
-            let x1 = x0 + CGFloat(cursorWidth) / CGFloat(width)
-            let y1 = y0 + CGFloat(cursorHeight) / CGFloat(height)
+        // Draw the remote cursor shape at the last pointer position, inside the
+        // aspect-fit content rectangle.
+        let drawableSize = view.drawableSize
+        if let cursorPipeline, let cursorTexture, modelWidth > 0, modelHeight > 0,
+           cursorWidth > 0, cursorHeight > 0,
+           drawableSize.width > 0, drawableSize.height > 0 {
+            let fit = AspectFit.rect(container: drawableSize, content: contentSize)
+            let u0 = (CGFloat(model.pointerX) - cursorHotspot.x) / CGFloat(modelWidth)
+            let v0 = (CGFloat(model.pointerY) - cursorHotspot.y) / CGFloat(modelHeight)
+            let u1 = u0 + CGFloat(cursorWidth) / CGFloat(modelWidth)
+            let v1 = v0 + CGFloat(cursorHeight) / CGFloat(modelHeight)
+            let x0 = fit.minX + u0 * fit.width
+            let y0 = fit.minY + v0 * fit.height
+            let x1 = fit.minX + u1 * fit.width
+            let y1 = fit.minY + v1 * fit.height
             // Clip space: x in [-1,1], y in [1,-1] (top-left origin)
             var rect = SIMD4<Float>(
-                Float(x0 * 2 - 1), Float(1 - y1 * 2),
-                Float(x1 * 2 - 1), Float(1 - y0 * 2)
+                Float(x0 / drawableSize.width * 2 - 1),
+                Float(1 - y1 / drawableSize.height * 2),
+                Float(x1 / drawableSize.width * 2 - 1),
+                Float(1 - y0 / drawableSize.height * 2)
             )
             encoder.setRenderPipelineState(cursorPipeline)
             encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)

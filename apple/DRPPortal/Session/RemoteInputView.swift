@@ -98,13 +98,13 @@ struct RemoteInputView: UIViewRepresentable {
             guard let view, view.bounds.width > 0, view.bounds.height > 0 else { return nil }
             let fbW = CGFloat(max(model.desktopWidth, 1))
             let fbH = CGFloat(max(model.desktopHeight, 1))
-            let scale = min(view.bounds.width / fbW, view.bounds.height / fbH)
-            let drawnW = fbW * scale
-            let drawnH = fbH * scale
-            let originX = (view.bounds.width - drawnW) / 2
-            let originY = (view.bounds.height - drawnH) / 2
-            let rx = (point.x - originX) / scale
-            let ry = (point.y - originY) / scale
+            let fit = AspectFit.rect(
+                container: view.bounds.size,
+                content: CGSize(width: fbW, height: fbH)
+            )
+            guard fit.width > 0, fit.height > 0 else { return nil }
+            let rx = (point.x - fit.minX) / fit.width * fbW
+            let ry = (point.y - fit.minY) / fit.height * fbH
             guard rx >= 0, ry >= 0, rx < fbW, ry < fbH else { return nil }
             return (UInt16(rx), UInt16(ry))
         }
