@@ -88,4 +88,24 @@ struct PortalSessionModelTests {
         #expect(!model.isZoomed)
         #expect(model.viewport == Viewport())
     }
+
+    @Test func softwareKeyboardTogglesAndResets() {
+        let model = PortalSessionModel()
+        #expect(!model.softwareKeyboardVisible)
+        model.showSoftwareKeyboard()
+        #expect(model.softwareKeyboardVisible)
+        model.hideSoftwareKeyboard()
+        #expect(!model.softwareKeyboardVisible)
+        model.toggleSoftwareKeyboard()
+        #expect(model.softwareKeyboardVisible)
+        model.disconnect()
+        #expect(!model.softwareKeyboardVisible)
+    }
+
+    @Test func errorHidesSoftwareKeyboard() {
+        let model = PortalSessionModel()
+        model.showSoftwareKeyboard()
+        model.handle(.error(message: "connection lost"))
+        #expect(!model.softwareKeyboardVisible)
+    }
 }

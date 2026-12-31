@@ -32,6 +32,8 @@ final class PortalSessionModel {
     /// the touch input mapping both read it.
     var viewport = Viewport()
     var isZoomed: Bool { viewport.isZoomed }
+    /// True while the on-screen keyboard is presented for typing into the Mac.
+    var softwareKeyboardVisible = false
     /// Size of the remote framebuffer in pixels, for viewport geometry.
     var contentSize: CGSize {
         CGSize(width: max(desktopWidth, 1), height: max(desktopHeight, 1))
@@ -79,6 +81,7 @@ final class PortalSessionModel {
         lastError = nil
         supportsGestures = false
         viewport = Viewport()
+        softwareKeyboardVisible = false
         firstTilesLogged = false
         Self.log.info(
             "connect: transport=\(host.transport.rawValue, privacy: .public) quality=\(host.quality.rawValue, privacy: .public) auth=\(host.authMode.rawValue, privacy: .public) hasPassword=\(!password.isEmpty, privacy: .public)"
@@ -141,6 +144,7 @@ final class PortalSessionModel {
         audioDecoder.invalidate()
         audioPlayer.stop()
         viewport = Viewport()
+        softwareKeyboardVisible = false
         needsReconnect = false
         phase = .closed
     }
@@ -160,12 +164,46 @@ final class PortalSessionModel {
         pendingTiles.removeAll()
         pendingVideoFrame = nil
         viewport = Viewport()
+        softwareKeyboardVisible = false
         needsReconnect = true
         phase = .idle
     }
 
     func sendKey(down: Bool, keysym: UInt32) {
         session?.keyEvent(down: down, keysym: keysym)
+    }
+
+    /// Present the on-screen keyboard.
+    func showSoftwareKeyboard() {
+        softwareKeyboardVisible = true
+    }
+
+    /// Dismiss the on-screen keyboard.
+    func hideSoftwareKeyboard() {
+        softwareKeyboardVisible = false
+    }
+
+    /// Toggle the on-screen keyboard from the session toolbar.
+    func toggleSoftwareKeyboard() {
+        softwareKeyboardVisible.toggle()
+    }
+
+    /// Type text from the on-screen keyboard as key down/up pairs. Any latched
+    /// sticky modifier applies to the next character and is released after it,
+    /// matching the hardware-keyboard path.
+    func typeText(_ text: String) {
+        for keysym in Keysym.keysyms(forText: text) {
+            sendKey(down: true, keysym: keysym)
+            sendKey(down: false, keysym: keysym)
+            releaseStickyModifiers()
+        }
+    }
+
+    /// Send the on-screen keyboard's delete key.
+    func typeBackspace() {
+        sendKey(down: true, keysym: Keysym.backSpace)
+        sendKey(down: false, keysym: Keysym.backSpace)
+        releaseStickyModifiers()
     }
 
     /// Latch a modifier down (or release it) from the toolbar. A latched
@@ -263,6 +301,7 @@ final class PortalSessionModel {
                 // An error event arrives right before the closed state: keep
                 // the failure on screen instead of replacing it with the
                 // generic "Session ended" view.
+                softwareKeyboardVisible = false
                 if case .failed = phase {
                     break
                 }
@@ -318,6 +357,7 @@ final class PortalSessionModel {
             break
         case .error(let message):
             lastError = message
+            softwareKeyboardVisible = false
             phase = .failed(message)
             Self.log.error("session error: \(message, privacy: .public)")
         }

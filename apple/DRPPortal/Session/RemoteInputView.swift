@@ -5,7 +5,7 @@ import UIKit
 /// Transparent UIKit overlay that turns touch gestures into RFB pointer events.
 ///
 /// Gesture map:
-/// - tap: left click
+/// - tap: left click; also shows the on-screen keyboard when hidden
 /// - double tap: double click
 /// - drag: left-button drag
 /// - two-finger tap: right click
@@ -119,6 +119,11 @@ struct RemoteInputView: UIViewRepresentable {
             let clicks = UInt8(min(max(g.numberOfTapsRequired, 1), 7))
             model.sendPointerClick(buttons: 1, x: x, y: y, clicks: clicks)
             model.sendPointerClick(buttons: 0, x: x, y: y, clicks: clicks)
+            // The protocol does not report remote text focus, so a left click is
+            // the signal to bring the on-screen keyboard up when it is hidden.
+            if Settings.shared.showKeyboardOnTap {
+                model.showSoftwareKeyboard()
+            }
         }
 
         @objc func handleTwoFingerTap(_ g: UITapGestureRecognizer) {

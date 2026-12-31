@@ -13,6 +13,7 @@ final class Settings {
 
     private enum Key {
         static let naturalScrolling = "settings.naturalScrolling"
+        static let showKeyboardOnTap = "settings.showKeyboardOnTap"
     }
 
     private let defaults: UserDefaults
@@ -23,6 +24,12 @@ final class Settings {
         didSet { defaults.set(naturalScrolling, forKey: Key.naturalScrolling) }
     }
 
+    /// Tapping the remote screen also shows the on-screen keyboard (the
+    /// default). The keyboard button in the session toolbar always works.
+    var showKeyboardOnTap: Bool {
+        didSet { defaults.set(showKeyboardOnTap, forKey: Key.showKeyboardOnTap) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         // `bool(forKey:)` is false for an absent key, so default to true when
@@ -31,6 +38,11 @@ final class Settings {
             self.naturalScrolling = true
         } else {
             self.naturalScrolling = defaults.bool(forKey: Key.naturalScrolling)
+        }
+        if defaults.object(forKey: Key.showKeyboardOnTap) == nil {
+            self.showKeyboardOnTap = true
+        } else {
+            self.showKeyboardOnTap = defaults.bool(forKey: Key.showKeyboardOnTap)
         }
     }
 }

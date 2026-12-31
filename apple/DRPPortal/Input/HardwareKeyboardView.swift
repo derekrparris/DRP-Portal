@@ -22,13 +22,19 @@ struct HardwareKeyboardView: UIViewRepresentable {
     func makeUIView(context: Context) -> KeyboardCaptureView {
         let view = KeyboardCaptureView()
         view.coordinator = context.coordinator
+        view.automaticallyBecomesFirstResponder = !model.softwareKeyboardVisible
         view.backgroundColor = .clear
         return view
     }
 
     func updateUIView(_ uiView: KeyboardCaptureView, context: Context) {
         uiView.coordinator = context.coordinator
-        uiView.becomeFirstResponderIfNeeded()
+        uiView.automaticallyBecomesFirstResponder = !model.softwareKeyboardVisible
+        if model.softwareKeyboardVisible {
+            if uiView.isFirstResponder { _ = uiView.resignFirstResponder() }
+        } else {
+            uiView.becomeFirstResponderIfNeeded()
+        }
     }
 
     @MainActor
@@ -112,8 +118,11 @@ struct HardwareKeyboardView: UIViewRepresentable {
 }
 
 /// The responder that actually receives `pressesBegan`/`pressesEnded`.
-final class KeyboardCaptureView: UIView {
+class KeyboardCaptureView: UIView {
     weak var coordinator: HardwareKeyboardView.Coordinator?
+    /// False for the on-screen keyboard responder, which becomes first
+    /// responder only when software input is requested.
+    var automaticallyBecomesFirstResponder = true
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -124,7 +133,9 @@ final class KeyboardCaptureView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        becomeFirstResponderIfNeeded()
+        if automaticallyBecomesFirstResponder {
+            becomeFirstResponderIfNeeded()
+        }
     }
 
     func becomeFirstResponderIfNeeded() {

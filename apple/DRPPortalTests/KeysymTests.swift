@@ -89,4 +89,25 @@ struct KeysymTests {
         #expect(Keysym.forCharacter("`") == 0x60)
         #expect(Keysym.forCharacter("ab") == nil)
     }
+
+    @Test func typedCharactersMapToKeysyms() {
+        #expect(Keysym.forTypedCharacter("a") == 0x61)
+        #expect(Keysym.forTypedCharacter("A") == 0x41)
+        #expect(Keysym.forTypedCharacter("!") == 0x21)
+        #expect(Keysym.forTypedCharacter(" ") == 0x20)
+        #expect(Keysym.forTypedCharacter("\n") == Keysym.returnKey)
+        #expect(Keysym.forTypedCharacter("\r\n") == Keysym.returnKey)
+        #expect(Keysym.forTypedCharacter("\t") == Keysym.tab)
+    }
+
+    @Test func nonASCIITypedCharactersUseUnicodeKeysyms() {
+        #expect(Keysym.forTypedCharacter("é") == 0x00E9)
+        #expect(Keysym.forTypedCharacter("⌘") == 0x01002318)
+        #expect(Keysym.forTypedCharacter("😀") == 0x0101F600)
+    }
+
+    @Test func textExpandsToKeysymsInOrder() {
+        #expect(Keysym.keysyms(forText: "Hi!\n") == [0x48, 0x69, 0x21, Keysym.returnKey])
+        #expect(Keysym.keysyms(forText: "") == [])
+    }
 }

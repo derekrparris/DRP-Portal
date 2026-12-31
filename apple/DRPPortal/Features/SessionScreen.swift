@@ -23,7 +23,7 @@ struct SessionScreen: View {
                     .ignoresSafeArea()
                     .overlay { RemoteInputView(model: model).ignoresSafeArea() }
                     .overlay { HardwareKeyboardView(model: model).ignoresSafeArea() }
-                    .overlay(alignment: .bottom) { toolbar }
+                    .overlay { SoftwareKeyboardView(model: model).ignoresSafeArea() }
             case .failed(let message):
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle)
@@ -40,6 +40,14 @@ struct SessionScreen: View {
                 }
             }
         }
+        // Keep the toolbar above the on-screen keyboard: ignore only the
+        // container's bottom safe area, not the keyboard region.
+        .overlay(alignment: .bottom) {
+            if model.phase == .streaming {
+                toolbar
+            }
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
         .navigationTitle(host.name)
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -94,6 +102,13 @@ struct SessionScreen: View {
                 .accessibilityValue("\(zoomPercent) percent")
                 .accessibilityHint("Fits the remote screen to the view")
             }
+            Button {
+                model.toggleSoftwareKeyboard()
+            } label: {
+                Image(systemName: "keyboard")
+                    .foregroundStyle(model.softwareKeyboardVisible ? Color.accentColor : Color.primary)
+            }
+            .accessibilityLabel(model.softwareKeyboardVisible ? "Hide keyboard" : "Show keyboard")
             Button {
                 model.requestRefresh()
             } label: { Image(systemName: "arrow.clockwise") }

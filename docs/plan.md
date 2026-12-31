@@ -150,7 +150,7 @@ Frame path: **tile deltas only**; if profiling shows UniFFI copy overhead, add a
 - **Targets:** one app target, iPhone + iPad (universal), iOS 18.0+, Swift 6 strict concurrency, Observation.
 - **Modules (local SwiftPM packages):** `DRPFFI` (binary target + generated bindings), `DRPRenderer`, `DRPMedia`, `DRPUI`.
 - **Renderer:** `MTKView`/`CAMetalLayer`, one framebuffer texture (region uploads per dirty tile), separate cursor texture, `CADisplayLink` up to 120 Hz, aspect-fit + pan/zoom, external display scene support.
-- **Input:** direct touch (tap=click, drag=drag, two-finger tap=right-click, two-finger drag=scroll, pinch=view zoom, long-press-drag=click-drag); trackpad mode (relative pointer, rotate/Look Up as Apple gesture events, Phase 6); hardware keyboard (`pressesBegan/Ended` + `UIKeyCommand` with `wantsPriorityOverSystemBehavior` for ⌘Q/⌘Space/⌘Tab, USB-HID → X11 keysym table, sticky modifier bar); `UIPointerInteraction` for iPad mouse/trackpad.
+- **Input:** direct touch (tap=click, drag=drag, two-finger tap=right-click, two-finger drag=scroll, pinch=view zoom, long-press-drag=click-drag); trackpad mode (relative pointer, rotate/Look Up as Apple gesture events, Phase 6); hardware keyboard (`pressesBegan/Ended` + `UIKeyCommand` with `wantsPriorityOverSystemBehavior` for ⌘Q/⌘Space/⌘Tab, USB-HID → X11 keysym table, sticky modifier bar); on-screen keyboard (`UIKeyInput` responder, tap to show, toolbar toggle, Hide Keyboard accessory, Settings toggle); `UIPointerInteraction` for iPad mouse/trackpad.
 - **Clipboard:** `UIPasteboard` ↔ Apple pasteboard archive (`0x1f`/`0x0b`) in High Performance mode; `ClientCutText` in standard RFB; explicit user action only.
 - **Host store:** SwiftData `Host`; secrets in Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), optional Face ID gate.
 - **Tailscale UI:** `TailscaleSheet` — sign-in (opens `authURL` from `TailscaleManager.status()` in `ASWebAuthenticationSession`), node status pill (state, tailnet IP), sign-out; advanced: auth key, custom control URL.
@@ -264,7 +264,12 @@ on the Mac's `0x17` capability (`Session::supports_gesture_events`);
 recognize simultaneously); local `Viewport` zoom (pinch 1×–12× anchored at the
 pinch point, clamped so the framebuffer covers the view, two-finger pan while
 zoomed, pointer/cursor/renderer all mapped through the viewport, toolbar zoom
-percentage with tap-to-fit); Settings footer documenting the gestures.
+percentage with tap-to-fit); Settings footer documenting the gestures. Also:
+on-screen software keyboard — `SoftwareKeyboardInputView` as a `UIKeyInput`
+responder shows the system keyboard; tapping the remote screen shows it
+(unless the Settings "Show keyboard on tap" toggle is off), the session toolbar
+keyboard button toggles it, its input accessory hides it, sticky modifiers
+apply to typed characters, and the toolbar stays above the keyboard.
 **Remaining:** external display, localization, export-compliance review,
 TestFlight.
 

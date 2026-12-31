@@ -158,6 +158,34 @@ enum Keysym {
         return nil
     }
 
+    /// The keysym for a character produced by the on-screen keyboard.
+    ///
+    /// Printable ASCII is its own keysym, Latin-1 matches its code point,
+    /// and everything else uses X11's Unicode keysyms
+    /// (`0x01000000 | code point`). The Mac applies the character's case and
+    /// symbols itself, so shifted characters (`A`, `!`) map to their own keysyms.
+    static func forTypedCharacter(_ character: Character) -> UInt32? {
+        switch character {
+        case "\r\n", "\r", "\n": return returnKey
+        case "\t": return tab
+        case "\u{1b}": return escape
+        default: break
+        }
+        let scalars = character.unicodeScalars
+        guard scalars.count == 1, let scalar = scalars.first else { return nil }
+        let value = scalar.value
+        if value >= 0x20 && value <= 0x7E { return value }
+        if value >= 0xA0 && value <= 0xFF { return value }
+        if value > 0xFF && value <= 0x10FFFF { return 0x0100_0000 | value }
+        return nil
+    }
+
+    /// Keysyms for text produced by the on-screen keyboard, in order.
+    /// Characters with no keysym are skipped.
+    static func keysyms(forText text: String) -> [UInt32] {
+        text.compactMap(forTypedCharacter)
+    }
+
     /// True for the eight modifier usages (HID 0xE0…0xE7).
     static func isModifier(_ usage: Int) -> Bool {
         (0xE0...0xE7).contains(usage)

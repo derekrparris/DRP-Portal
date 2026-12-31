@@ -15,10 +15,11 @@ struct SettingsView: View {
             Form {
                 Section {
                     Toggle("Natural scrolling", isOn: $settings.naturalScrolling)
+                    Toggle("Show keyboard on tap", isOn: $settings.showKeyboardOnTap)
                 } header: {
                     Text("Input")
                 } footer: {
-                    Text("Pinch to zoom the view; drag with two fingers while zoomed to pan. In High Performance sessions: rotate to turn and tap with three fingers to Look Up.")
+                    Text("Tapping the remote screen shows the on-screen keyboard; the keyboard button in the session toolbar shows or hides it at any time. Pinch to zoom the view; drag with two fingers while zoomed to pan. In High Performance sessions: rotate to turn and tap with three fingers to Look Up.")
                 }
 
                 Section("Tailscale") {

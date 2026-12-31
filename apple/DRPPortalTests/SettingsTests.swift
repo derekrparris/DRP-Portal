@@ -33,4 +33,18 @@ struct SettingsTests {
         defaults.set(true, forKey: "settings.naturalScrolling")
         #expect(Settings(defaults: defaults).naturalScrolling)
     }
+
+    @Test func showKeyboardOnTapDefaultsToOn() {
+        let settings = Settings(defaults: freshDefaults())
+        #expect(settings.showKeyboardOnTap)
+    }
+
+    @Test func showKeyboardOnTapPersists() {
+        let defaults = freshDefaults()
+        let first = Settings(defaults: defaults)
+        first.showKeyboardOnTap = false
+
+        let second = Settings(defaults: defaults)
+        #expect(second.showKeyboardOnTap == false)
+    }
 }
