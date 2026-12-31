@@ -81,7 +81,7 @@ fn serve_rfb(fd: std::os::fd::OwnedFd, password: &'static str) {
 
     // 6. One FramebufferUpdate: one 4x4 ZRLE solid tile (BGRA 10,20,30,255)
     let mut raw = vec![1u8];
-    raw.extend_from_slice(&[10, 20, 30, 255]);
+    raw.extend_from_slice(&[10, 20, 30]); // 3-byte CPIXEL (BGRA8888, depth 24)
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
     enc.write_all(&raw).unwrap();
     let compressed = enc.finish().unwrap();

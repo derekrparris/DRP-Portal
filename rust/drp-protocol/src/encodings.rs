@@ -292,8 +292,58 @@ pub fn decode_hextile(
     Ok(())
 }
 
+/// Length in bytes of a ZRLE/TRLE CPIXEL for `pf`.
+///
+/// RFC 6143 §7.7.5: a 32-bit true-colour pixel with depth at most 24 whose
+/// red/green/blue bits all fit in the 3 least or 3 most significant bytes is
+/// sent as a 3-byte CPIXEL.
+fn cpixel_len(pf: &PixelFormat) -> usize {
+    if pf.true_colour && pf.bits_per_pixel == 32 && pf.depth <= 24 {
+        let mask = ((pf.red_max as u32) << pf.red_shift)
+            | ((pf.green_max as u32) << pf.green_shift)
+            | ((pf.blue_max as u32) << pf.blue_shift);
+        if mask & 0xFF00_0000 == 0 || mask & 0x0000_00FF == 0 {
+            return 3;
+        }
+    }
+    pf.bytes_per_pixel()
+}
+
+/// Convert a CPIXEL to (r, g, b), expanding a 3-byte CPIXEL to the pixel
+/// format's full 32-bit wire form first.
+fn cpixel_to_rgb(pf: &PixelFormat, bytes: &[u8]) -> (u8, u8, u8) {
+    if bytes.len() == pf.bytes_per_pixel() {
+        return pixel_to_rgb(pf, bytes);
+    }
+    let mask = ((pf.red_max as u32) << pf.red_shift)
+        | ((pf.green_max as u32) << pf.green_shift)
+        | ((pf.blue_max as u32) << pf.blue_shift);
+    let fits_lsb = mask & 0xFF00_0000 == 0;
+    let full = match (fits_lsb, pf.big_endian) {
+        (true, false) => [bytes[0], bytes[1], bytes[2], 0],
+        (true, true) => [0, bytes[0], bytes[1], bytes[2]],
+        (false, false) => [0, bytes[0], bytes[1], bytes[2]],
+        (false, true) => [bytes[0], bytes[1], bytes[2], 0],
+    };
+    pixel_to_rgb(pf, &full)
+}
+
+/// RLE run length shared by Plain RLE and Palette RLE: one more than the sum
+/// of the bytes, continuing while a byte is 255 (RFC 6143 §7.7.5).
+fn read_rle_length(zlib: &mut ZlibStream) -> Result<usize> {
+    let mut length = 1usize;
+    loop {
+        let b = zlib.take_u8()?;
+        length += b as usize;
+        if b != 255 {
+            return Ok(length);
+        }
+    }
+}
+
 /// Decode a ZRLE rectangle. The payload is a zlib stream (persistent across
-/// rectangles); the decompressed data is a sequence of 64×64 tiles.
+/// rectangles); the decompressed data is a sequence of 64×64 tiles in the
+/// TRLE subencoding scheme (RFC 6143 §7.7.6).
 pub fn decode_zrle(
     fb: &mut Framebuffer,
     pf: &PixelFormat,
@@ -301,7 +351,7 @@ pub fn decode_zrle(
     zlib: &mut ZlibStream,
     payload: &[u8],
 ) -> Result<()> {
-    let bpp = pf.bytes_per_pixel();
+    let cp = cpixel_len(pf);
     zlib.begin(payload);
 
     let mut y = 0;
@@ -314,10 +364,10 @@ pub fn decode_zrle(
             let mut bgra = vec![0u8; tw * th * 4];
             match sub {
                 0 => {
-                    // Raw tile.
-                    let data = zlib.take(tw * th * bpp)?;
+                    // Raw tile: CPIXELs too, not full PIXELs.
+                    let data = zlib.take(tw * th * cp)?;
                     for i in 0..tw * th {
-                        let (r, g, b) = pixel_to_rgb(pf, &data[i * bpp..(i + 1) * bpp]);
+                        let (r, g, b) = cpixel_to_rgb(pf, &data[i * cp..(i + 1) * cp]);
                         bgra[i * 4] = b;
                         bgra[i * 4 + 1] = g;
                         bgra[i * 4 + 2] = r;
@@ -326,19 +376,19 @@ pub fn decode_zrle(
                 }
                 1 => {
                     // Solid tile.
-                    let px = zlib.take(bpp)?;
-                    let (r, g, b) = pixel_to_rgb(pf, &px);
+                    let px = zlib.take(cp)?;
+                    let (r, g, b) = cpixel_to_rgb(pf, &px);
                     for i in 0..tw * th {
                         bgra[i * 4..i * 4 + 4].copy_from_slice(&[b, g, r, 255]);
                     }
                 }
                 2..=16 => {
-                    // Packed palette: `sub` colors, then packed indices.
+                    // Packed palette: `sub` colours, then packed indices.
                     let palette_len = sub as usize;
                     let mut palette = Vec::with_capacity(palette_len);
                     for _ in 0..palette_len {
-                        let px = zlib.take(bpp)?;
-                        let (r, g, b) = pixel_to_rgb(pf, &px);
+                        let px = zlib.take(cp)?;
+                        let (r, g, b) = cpixel_to_rgb(pf, &px);
                         palette.push([b, g, r, 255]);
                     }
                     let bits = if palette_len <= 2 {
@@ -362,59 +412,52 @@ pub fn decode_zrle(
                         }
                     }
                 }
-                128..=255 => {
-                    // Plain RLE: runs of (pixel, length).
-                    let run_len = (sub & 0x7f) as usize + 1;
-                    let px = zlib.take(bpp)?;
-                    let (r, g, b) = pixel_to_rgb(pf, &px);
-                    let color = [b, g, r, 255];
-                    let mut remaining = run_len;
+                128 => {
+                    // Plain RLE: runs of (CPIXEL, length) until the tile is full.
                     let mut pos = 0usize;
-                    while remaining > 0 {
-                        let take = remaining.min(tw * th - pos);
+                    while pos < tw * th {
+                        let px = zlib.take(cp)?;
+                        let (r, g, b) = cpixel_to_rgb(pf, &px);
+                        let color = [b, g, r, 255];
+                        let run = read_rle_length(zlib)?;
+                        let take = run.min(tw * th - pos);
                         for i in pos..pos + take {
                             bgra[i * 4..i * 4 + 4].copy_from_slice(&color);
                         }
                         pos += take;
-                        remaining -= take;
-                        if remaining > 0 {
-                            let more = zlib.take_u8()?;
-                            remaining = more as usize + 1;
-                        }
                     }
                 }
-                17..=127 => {
-                    // Palette RLE: `sub - 1` colors, then runs.
-                    let palette_len = (sub - 1) as usize;
+                130..=255 => {
+                    // Palette RLE: `sub - 128` colours, then runs of
+                    // (palette index, optional length).
+                    let palette_len = (sub - 128) as usize;
                     let mut palette = Vec::with_capacity(palette_len);
                     for _ in 0..palette_len {
-                        let px = zlib.take(bpp)?;
-                        let (r, g, b) = pixel_to_rgb(pf, &px);
+                        let px = zlib.take(cp)?;
+                        let (r, g, b) = cpixel_to_rgb(pf, &px);
                         palette.push([b, g, r, 255]);
                     }
                     let mut pos = 0usize;
                     while pos < tw * th {
-                        let idx_byte = zlib.take_u8()?;
-                        let mut run = (idx_byte & 0x7f) as usize + 1;
-                        let idx = (idx_byte >> 7) as usize;
+                        let index_byte = zlib.take_u8()?;
+                        let idx = (index_byte & 0x7f) as usize;
                         let color = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
-                        while run > 0 && pos < tw * th {
-                            bgra[pos * 4..pos * 4 + 4].copy_from_slice(&color);
-                            pos += 1;
-                            run -= 1;
+                        let run = if index_byte & 0x80 == 0 {
+                            1
+                        } else {
+                            read_rle_length(zlib)?
+                        };
+                        let take = run.min(tw * th - pos);
+                        for i in pos..pos + take {
+                            bgra[i * 4..i * 4 + 4].copy_from_slice(&color);
                         }
-                        while run > 0 {
-                            // Continuation bytes: high bit set means another follows.
-                            let more = zlib.take_u8()?;
-                            let mut extra = (more & 0x7f) as usize + 1;
-                            while extra > 0 && pos < tw * th {
-                                bgra[pos * 4..pos * 4 + 4].copy_from_slice(&color);
-                                pos += 1;
-                                extra -= 1;
-                            }
-                            run = if more & 0x80 != 0 { extra } else { 0 };
-                        }
+                        pos += take;
                     }
+                }
+                17..=127 | 129 => {
+                    return Err(WireError::Invalid(format!(
+                        "ZRLE subencoding {sub} is not defined"
+                    )));
                 }
             }
             fb.put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
@@ -575,7 +618,7 @@ mod tests {
     fn zrle_solid_tile() {
         let mut fb = Framebuffer::new(64, 64);
         let mut raw = vec![1u8]; // solid
-        raw.extend_from_slice(&[5, 6, 7, 255]);
+        raw.extend_from_slice(&[5, 6, 7]); // 3-byte CPIXEL (BGRA8888, depth 24)
         let compressed = compress(&raw);
         let mut z = ZlibStream::new();
         decode_zrle(
@@ -595,7 +638,7 @@ mod tests {
         let mut fb = Framebuffer::new(2, 2);
         let mut raw = vec![0u8]; // raw tile
         for i in 0..4u8 {
-            raw.extend_from_slice(&[i, i, i, 255]);
+            raw.extend_from_slice(&[i, i, i]);
         }
         let compressed = compress(&raw);
         let mut z = ZlibStream::new();
@@ -607,8 +650,8 @@ mod tests {
     fn zrle_packed_palette() {
         let mut fb = Framebuffer::new(4, 1);
         let mut raw = vec![2u8]; // 2-color palette
-        raw.extend_from_slice(&[0, 0, 0, 255]); // color 0
-        raw.extend_from_slice(&[255, 255, 255, 255]); // color 1
+        raw.extend_from_slice(&[0, 0, 0]); // color 0 (3-byte CPIXEL)
+        raw.extend_from_slice(&[255, 255, 255]); // color 1
         raw.push(0b0101_0000); // indices: 0,1,0,1
         let compressed = compress(&raw);
         let mut z = ZlibStream::new();
@@ -622,14 +665,92 @@ mod tests {
     #[test]
     fn zrle_plain_rle() {
         let mut fb = Framebuffer::new(4, 1);
-        // sub = 128 | (run_len - 1) => run of 4
-        let mut raw = vec![128u8 + 3];
-        raw.extend_from_slice(&[9, 8, 7, 255]);
+        // sub = 128 (Plain RLE), 3-byte CPIXEL, then run length - 1 = 3.
+        let mut raw = vec![128u8];
+        raw.extend_from_slice(&[9, 8, 7]);
+        raw.push(3);
         let compressed = compress(&raw);
         let mut z = ZlibStream::new();
         decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 4, 1), &mut z, &compressed).unwrap();
         for i in 0..4 {
             assert_eq!(&fb.pixels()[i * 4..i * 4 + 4], &[9, 8, 7, 255]);
+        }
+    }
+
+    #[test]
+    fn zrle_plain_rle_multiple_runs() {
+        let mut fb = Framebuffer::new(4, 1);
+        // Two runs, each with its own CPIXEL: 2 pixels of colour A, 2 of B.
+        let mut raw = vec![128u8];
+        raw.extend_from_slice(&[1, 2, 3]);
+        raw.push(1); // run of 2
+        raw.extend_from_slice(&[4, 5, 6]);
+        raw.push(1); // run of 2
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 4, 1), &mut z, &compressed).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[1, 2, 3, 255]);
+        assert_eq!(&fb.pixels()[4..8], &[1, 2, 3, 255]);
+        assert_eq!(&fb.pixels()[8..12], &[4, 5, 6, 255]);
+        assert_eq!(&fb.pixels()[12..16], &[4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn zrle_plain_rle_length_continuation() {
+        // A 4x64 tile is 256 pixels: length 256 is encoded as [255, 0]
+        // (one more than the sum of the bytes: 1 + 255 + 0).
+        let mut fb = Framebuffer::new(4, 64);
+        let mut raw = vec![128u8];
+        raw.extend_from_slice(&[9, 8, 7]);
+        raw.extend_from_slice(&[255, 0]);
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(
+            &mut fb,
+            &pf32(),
+            Rect::new(0, 0, 4, 64),
+            &mut z,
+            &compressed,
+        )
+        .unwrap();
+        assert_eq!(&fb.pixels()[..4], &[9, 8, 7, 255]);
+        let last = 255 * 4;
+        assert_eq!(&fb.pixels()[last..last + 4], &[9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn zrle_palette_rle() {
+        let mut fb = Framebuffer::new(4, 1);
+        // sub = 130 => palette of 2 CPIXELs, then Palette RLE runs.
+        let mut raw = vec![130u8];
+        raw.extend_from_slice(&[10, 20, 30]); // index 0
+        raw.extend_from_slice(&[40, 50, 60]); // index 1
+        raw.push(0x00); // index 0, run length 1
+        raw.push(0x81); // index 1, run length follows
+        raw.push(2); // run length 3
+        let compressed = compress(&raw);
+        let mut z = ZlibStream::new();
+        decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 4, 1), &mut z, &compressed).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[10, 20, 30, 255]);
+        for i in 1..4 {
+            assert_eq!(&fb.pixels()[i * 4..i * 4 + 4], &[40, 50, 60, 255]);
+        }
+    }
+
+    #[test]
+    fn zrle_rejects_undefined_subencodings() {
+        // 17..=126 are unused, and 127/129 (palette reuse) are not allowed in
+        // ZRLE.
+        for sub in [17u8, 126, 127, 129] {
+            let mut fb = Framebuffer::new(1, 1);
+            let compressed = compress(&[sub]);
+            let mut z = ZlibStream::new();
+            let err = decode_zrle(&mut fb, &pf32(), Rect::new(0, 0, 1, 1), &mut z, &compressed)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("not defined"),
+                "subencoding {sub}: {err}"
+            );
         }
     }
 
@@ -641,13 +762,13 @@ mod tests {
         // One continuous zlib stream, sync-flushed after each rectangle.
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         let mut raw1 = vec![1u8];
-        raw1.extend_from_slice(&[1, 1, 1, 255]);
+        raw1.extend_from_slice(&[1, 1, 1]);
         enc.write_all(&raw1).unwrap();
         enc.flush().unwrap();
         let chunk1 = enc.get_ref().clone();
 
         let mut raw2 = vec![1u8];
-        raw2.extend_from_slice(&[3, 3, 3, 255]);
+        raw2.extend_from_slice(&[3, 3, 3]);
         enc.write_all(&raw2).unwrap();
         let chunk2_full = enc.finish().unwrap();
         let chunk2 = &chunk2_full[chunk1.len()..];
@@ -662,12 +783,12 @@ mod tests {
     /// A ZRLE payload of raw (uncompressed) 64×64 tiles, each filled with a
     /// pixel derived from its index.
     fn zrle_raw_tiles(tiles: usize) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(tiles * (1 + 64 * 64 * 4));
+        let mut raw = Vec::with_capacity(tiles * (1 + 64 * 64 * 3));
         for t in 0..tiles {
             raw.push(0u8); // raw tile
             let px = (t % 251) as u8;
             for _ in 0..(64 * 64) {
-                raw.extend_from_slice(&[px, 0, 0, 255]);
+                raw.extend_from_slice(&[px, 0, 0]);
             }
         }
         raw
@@ -686,12 +807,12 @@ mod tests {
 
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         let mut raw1 = vec![1u8]; // solid tile
-        raw1.extend_from_slice(&[1, 2, 3, 255]);
+        raw1.extend_from_slice(&[1, 2, 3]);
         enc.write_all(&raw1).unwrap();
         enc.flush().unwrap();
         let chunk1 = enc.get_ref().clone();
 
-        // Second rectangle: 16 raw tiles -> 16 * (1 + 16384) bytes, far more
+        // Second rectangle: 16 raw tiles -> 16 * (1 + 12288) bytes, far more
         // than one 64 KiB scratch buffer, forcing several `decompress` calls.
         enc.write_all(&zrle_raw_tiles(16)).unwrap();
         let full = enc.finish().unwrap();
@@ -727,17 +848,17 @@ mod tests {
 
         // Now hand it the rest of the stream as a new payload: the unconsumed
         // bytes must be decoded first.
-        enc.write_all(&[1u8, 9, 9, 9, 255]).unwrap(); // solid tile
+        enc.write_all(&[1u8, 9, 9, 9]).unwrap(); // solid tile
         let full = enc.finish().unwrap();
         let chunk2 = &full[chunk1.len()..];
         z.begin(chunk2);
-        // 8 tiles * (1 + 64*64*4) bytes + 5 bytes for the solid tile, minus the
+        // 8 tiles * (1 + 64*64*3) bytes + 4 bytes for the solid tile, minus the
         // 64 KiB already taken.
-        let total = 8 * (1 + 64 * 64 * 4) + 5;
+        let total = 8 * (1 + 64 * 64 * 3) + 4;
         let remaining = total - 64 * 1024;
         let rest = z.take_bytes(remaining).unwrap();
         assert_eq!(rest.len(), remaining);
-        assert_eq!(&rest[rest.len() - 5..], &[1, 9, 9, 9, 255]); // solid tile sub-byte + pixel
+        assert_eq!(&rest[rest.len() - 4..], &[1, 9, 9, 9]); // solid tile sub-byte + CPIXEL
     }
 
     #[test]

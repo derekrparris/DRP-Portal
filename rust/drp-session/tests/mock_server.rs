@@ -58,7 +58,7 @@ async fn mock_server(password: &'static str) -> (u16, tokio::task::JoinHandle<()
 
         // 6. Send one FramebufferUpdate: one 4x4 ZRLE solid tile (color 10,20,30)
         let mut raw = vec![1u8]; // solid tile
-        raw.extend_from_slice(&[10, 20, 30, 255]); // BGRA
+        raw.extend_from_slice(&[10, 20, 30]); // 3-byte CPIXEL (BGRA8888, depth 24)
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&raw).unwrap();
         let compressed = enc.finish().unwrap();
