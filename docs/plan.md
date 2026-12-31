@@ -250,8 +250,13 @@ DRP-Portal/
 chords, sticky modifier bar (⌃/⌥/⌘/⇧ latch until the next key), idle timer
 disabled during a session, background teardown + foreground reconnect, app
 `PrivacyInfo.xcprivacy`, and a `DRPPortalTests` unit-test target wired into CI.
-**Remaining:** trackpad gestures, external display, localization, App Store
-assets, export-compliance review, TestFlight.
+Also: Settings screen (natural scrolling, Tailscale node, diagnostics,
+licenses/attribution), "Test connection" probe (`drp-ffi::probe` + Add Host
+sheet), 1024×1024 opaque app icon, accessibility labels on the session
+toolbar, and CI fixes (validator SIGPIPE, cargo-deny on macOS, Swift 6
+concurrency errors on the CI Xcode).
+**Remaining:** trackpad gestures, external display, localization,
+export-compliance review, TestFlight.
 
 ## 8. Testing & CI
 
