@@ -34,6 +34,8 @@ final class PortalSessionModel {
     var isZoomed: Bool { viewport.isZoomed }
     /// True while the on-screen keyboard is presented for typing into the Mac.
     var softwareKeyboardVisible = false
+    /// True while the app switcher is open (Command held down) from the toolbar.
+    private(set) var appSwitcherActive = false
     /// Size of the remote framebuffer in pixels, for viewport geometry.
     var contentSize: CGSize {
         CGSize(width: max(desktopWidth, 1), height: max(desktopHeight, 1))
@@ -137,6 +139,7 @@ final class PortalSessionModel {
 
     func disconnect() {
         releaseStickyModifiers()
+        endAppSwitcher()
         session?.disconnect()
         session = nil
         listener = nil
@@ -155,6 +158,7 @@ final class PortalSessionModel {
     func suspendForBackground() {
         guard phase == .streaming || phase == .connecting else { return }
         releaseStickyModifiers()
+        endAppSwitcher()
         session?.disconnect()
         session = nil
         listener = nil
@@ -204,6 +208,38 @@ final class PortalSessionModel {
         sendKey(down: true, keysym: Keysym.backSpace)
         sendKey(down: false, keysym: Keysym.backSpace)
         releaseStickyModifiers()
+    }
+
+    /// Open macOS's app switcher: hold Command and press Tab once. Call
+    /// `cycleAppSwitcher()` to advance to the next app and `endAppSwitcher()`
+    /// to release Command and activate the selection.
+    func beginAppSwitcher() {
+        guard !appSwitcherActive else { return }
+        releaseStickyModifiers()
+        appSwitcherActive = true
+        sendKey(down: true, keysym: Keysym.metaLeft)
+        sendKey(down: true, keysym: Keysym.tab)
+        sendKey(down: false, keysym: Keysym.tab)
+    }
+
+    /// Advance the open app switcher to the next app (Command+Tab).
+    func cycleAppSwitcher() {
+        guard appSwitcherActive else { return }
+        sendKey(down: true, keysym: Keysym.tab)
+        sendKey(down: false, keysym: Keysym.tab)
+    }
+
+    /// Release Command to activate the app selected in the switcher.
+    func endAppSwitcher() {
+        guard appSwitcherActive else { return }
+        sendKey(down: false, keysym: Keysym.metaLeft)
+        appSwitcherActive = false
+    }
+
+    /// One-shot Command+Tab for accessibility activation.
+    func switchToPreviousApp() {
+        beginAppSwitcher()
+        endAppSwitcher()
     }
 
     /// Latch a modifier down (or release it) from the toolbar. A latched
@@ -302,6 +338,7 @@ final class PortalSessionModel {
                 // the failure on screen instead of replacing it with the
                 // generic "Session ended" view.
                 softwareKeyboardVisible = false
+                endAppSwitcher()
                 if case .failed = phase {
                     break
                 }
@@ -358,6 +395,7 @@ final class PortalSessionModel {
         case .error(let message):
             lastError = message
             softwareKeyboardVisible = false
+            endAppSwitcher()
             phase = .failed(message)
             Self.log.error("session error: \(message, privacy: .public)")
         }

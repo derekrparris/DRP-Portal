@@ -9,6 +9,7 @@ struct SessionScreen: View {
     @State private var password = ""
     @State private var needsPassword = false
     @State private var didStart = false
+    @State private var appSwitcherTask: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -68,7 +69,10 @@ struct SessionScreen: View {
         }
         // The remote screen is the content: never let the device sleep on it.
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            stopAppSwitcher()
+        }
         // iOS suspends the process in the background, so the TCP session is
         // dead on return. Tear it down explicitly and reconnect on foreground
         // rather than waiting for a half-open socket to time out.
@@ -85,7 +89,7 @@ struct SessionScreen: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 12) {
             stickyModifier("control", keysym: Keysym.controlLeft, label: "Control")
             stickyModifier("option", keysym: Keysym.altLeft, label: "Option")
             stickyModifier("command", keysym: Keysym.metaLeft, label: "Command")
@@ -102,6 +106,7 @@ struct SessionScreen: View {
                 .accessibilityValue("\(zoomPercent) percent")
                 .accessibilityHint("Fits the remote screen to the view")
             }
+            appSwitcherButton
             Button {
                 model.toggleSoftwareKeyboard()
             } label: {
@@ -118,7 +123,7 @@ struct SessionScreen: View {
             } label: { Image(systemName: "xmark.circle.fill") }
                 .accessibilityLabel("Disconnect")
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.bottom, 24)
@@ -126,6 +131,48 @@ struct SessionScreen: View {
 
     private var zoomPercent: Int {
         Int((model.viewport.scale * 100).rounded())
+    }
+
+    /// Tap sends Command+Tab to switch to the previous app; holding repeats Tab
+    /// to cycle through the open apps and lifting releases Command to select.
+    private var appSwitcherButton: some View {
+        Text("⌘⇥")
+            .font(.body.monospaced())
+            .foregroundStyle(model.appSwitcherActive ? Color.accentColor : Color.primary)
+            .padding(.vertical, 2)
+            .padding(.horizontal, 2)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in startAppSwitcherIfNeeded() }
+                    .onEnded { _ in stopAppSwitcher() }
+            )
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Switch apps")
+            .accessibilityHint("Tap to switch to the previous app; hold to cycle through open apps")
+            .accessibilityAction {
+                model.switchToPreviousApp()
+            }
+    }
+
+    private func startAppSwitcherIfNeeded() {
+        guard !model.appSwitcherActive else { return }
+        model.beginAppSwitcher()
+        appSwitcherTask?.cancel()
+        appSwitcherTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, model.appSwitcherActive else { break }
+                model.cycleAppSwitcher()
+            }
+        }
+    }
+
+    private func stopAppSwitcher() {
+        appSwitcherTask?.cancel()
+        appSwitcherTask = nil
+        model.endAppSwitcher()
     }
 
     /// A latched modifier: tap to hold it down on the Mac, tap again to let

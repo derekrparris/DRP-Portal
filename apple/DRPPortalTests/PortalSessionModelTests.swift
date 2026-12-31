@@ -108,4 +108,31 @@ struct PortalSessionModelTests {
         model.handle(.error(message: "connection lost"))
         #expect(!model.softwareKeyboardVisible)
     }
+
+    @Test func appSwitcherLifecycle() {
+        let model = PortalSessionModel()
+        model.toggleStickyModifier(Keysym.metaLeft)
+        #expect(model.stickyModifiers.contains(Keysym.metaLeft))
+
+        model.beginAppSwitcher()
+        #expect(model.appSwitcherActive)
+        #expect(model.stickyModifiers.isEmpty)
+
+        model.cycleAppSwitcher()
+        #expect(model.appSwitcherActive)
+
+        model.endAppSwitcher()
+        #expect(!model.appSwitcherActive)
+
+        model.switchToPreviousApp()
+        #expect(!model.appSwitcherActive)
+    }
+
+    @Test func disconnectEndsAppSwitcher() {
+        let model = PortalSessionModel()
+        model.beginAppSwitcher()
+        #expect(model.appSwitcherActive)
+        model.disconnect()
+        #expect(!model.appSwitcherActive)
+    }
 }
