@@ -10,7 +10,11 @@ import Foundation
 /// access units (10 ms), one per RTP packet. The AudioSpecificConfig is
 /// `F8 E6 50 00` (object type 39, 48 kHz, stereo, 480-sample frames), which
 /// the Mac never sends on the wire.
-final class AACELDDecoder {
+///
+/// `@unchecked Sendable`: every mutable field is touched only on `queue`
+/// (decode and invalidate both hop onto it), so the class is safe to capture
+/// in the `@Sendable` queue closures.
+final class AACELDDecoder: @unchecked Sendable {
     /// Called with decoded PCM (float32 interleaved stereo, 48 kHz).
     var onSamples: (([Float], Int) -> Void)?
 
@@ -92,24 +96,29 @@ final class AACELDDecoder {
         packetCount += 1
 
         var outBuffer = [Float](repeating: 0, count: Self.frameSamples * Self.channels)
-        var outDesc = AudioBufferList(
-            mNumberBuffers: 1,
-            mBuffers: AudioBuffer(
-                mNumberChannels: UInt32(Self.channels),
-                mDataByteSize: UInt32(outBuffer.count * MemoryLayout<Float>.size),
-                mData: &outBuffer
-            )
-        )
         var packetsDecoded: UInt32 = 0
-        let status = withUnsafeMutablePointer(to: &outDesc) { ablPtr in
-            AudioConverterFillComplexBuffer(
-                converter,
-                Self.inputProc,
-                Unmanaged.passUnretained(self).toOpaque(),
-                &packetsDecoded,
-                ablPtr,
-                nil
+        // The converter writes through `mData`, so the buffer's pointer must
+        // outlive the call: take it from `withUnsafeMutableBufferPointer`
+        // rather than passing `&outBuffer` (a temporary pointer).
+        let status: OSStatus = outBuffer.withUnsafeMutableBufferPointer { out in
+            var outDesc = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: UInt32(Self.channels),
+                    mDataByteSize: UInt32(out.count * MemoryLayout<Float>.size),
+                    mData: out.baseAddress
+                )
             )
+            return withUnsafeMutablePointer(to: &outDesc) { ablPtr in
+                AudioConverterFillComplexBuffer(
+                    converter,
+                    Self.inputProc,
+                    Unmanaged.passUnretained(self).toOpaque(),
+                    &packetsDecoded,
+                    ablPtr,
+                    nil
+                )
+            }
         }
         if status != noErr {
             lastError = "AudioConverterFillComplexBuffer failed: \(status)"

@@ -75,6 +75,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         buildPipeline()
     }
 
+    /// `MTKView.device` is main-actor isolated; this is called from
+    /// `makeUIView`, which is main-actor too.
+    @MainActor
     func attach(to view: MTKView) {
         view.device = device
     }

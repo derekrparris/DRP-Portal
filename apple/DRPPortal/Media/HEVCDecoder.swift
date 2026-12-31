@@ -12,7 +12,11 @@ import VideoToolbox
 /// PPS) arrive in-band in keyframe access units; we build the format
 /// description from them and feed every access unit as a `CMSampleBuffer`.
 /// Decoded frames come back as `CVPixelBuffer`s (4:4:4 8-bit, full range).
-final class HEVCDecoder {
+///
+/// `@unchecked Sendable`: every mutable field is touched only on `queue`
+/// (decode and invalidate both hop onto it), so the class is safe to capture
+/// in the `@Sendable` queue closures.
+final class HEVCDecoder: @unchecked Sendable {
     /// Called on the decoder's queue with each decoded frame.
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
 
