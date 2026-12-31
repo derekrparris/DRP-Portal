@@ -75,6 +75,7 @@ final class PortalSessionModel {
 
     private var session: PortalSession?
     private var listener: Listener?
+    private var mediaFallbackTask: Task<Void, Never>?
     private var firstTilesLogged = false
 
     func connect(host: Host, password: String) {
@@ -84,6 +85,9 @@ final class PortalSessionModel {
         supportsGestures = false
         viewport = Viewport()
         softwareKeyboardVisible = false
+        videoFramesDecoded = 0
+        videoAccessUnits = 0
+        audioFrames = 0
         firstTilesLogged = false
         Self.log.info(
             "connect: transport=\(host.transport.rawValue, privacy: .public) quality=\(host.quality.rawValue, privacy: .public) auth=\(host.authMode.rawValue, privacy: .public) hasPassword=\(!password.isEmpty, privacy: .public)"
@@ -114,17 +118,13 @@ final class PortalSessionModel {
             quality: Self.quality(host.quality),
             adaptiveMedia: host.quality == .highPerformance
         )
-        // Decoded HEVC frames go straight to the renderer.
+        // Decoded HEVC frames go straight to the renderer. The decoder calls
+        // this on its own queue, so hop to the main actor before touching the
+        // model and renderer.
         videoDecoder.onFrame = { [weak self] pixelBuffer, _ in
-            guard let self else { return }
-            self.pendingVideoFrame = pixelBuffer
-            self.videoFramesDecoded += 1
-            if self.videoFramesDecoded == 1 || self.videoFramesDecoded % 60 == 0 {
-                Self.log.info(
-                    "video frames decoded: \(self.videoFramesDecoded, privacy: .public)"
-                )
+            Task { @MainActor [weak self] in
+                self?.didDecodeVideoFrame(pixelBuffer)
             }
-            self.onVideoFrame?()
         }
         // Decoded AAC-ELD PCM goes to the audio player.
         audioDecoder.onSamples = { [weak self] samples, frames in
@@ -135,17 +135,24 @@ final class PortalSessionModel {
         }
         self.listener = listener
         self.session = PortalSession.connect(options: options, listener: listener)
+        if host.quality == .highPerformance {
+            startMediaFallbackWatchdog()
+        }
     }
 
     func disconnect() {
         releaseStickyModifiers()
         endAppSwitcher()
+        mediaFallbackTask?.cancel()
+        mediaFallbackTask = nil
         session?.disconnect()
         session = nil
         listener = nil
         videoDecoder.invalidate()
         audioDecoder.invalidate()
         audioPlayer.stop()
+        pendingTiles.removeAll()
+        pendingVideoFrame = nil
         viewport = Viewport()
         softwareKeyboardVisible = false
         needsReconnect = false
@@ -159,6 +166,8 @@ final class PortalSessionModel {
         guard phase == .streaming || phase == .connecting else { return }
         releaseStickyModifiers()
         endAppSwitcher()
+        mediaFallbackTask?.cancel()
+        mediaFallbackTask = nil
         session?.disconnect()
         session = nil
         listener = nil
@@ -190,6 +199,32 @@ final class PortalSessionModel {
     /// Toggle the on-screen keyboard from the session toolbar.
     func toggleSoftwareKeyboard() {
         softwareKeyboardVisible.toggle()
+    }
+
+    /// Watches the first seconds of a High Performance adaptive-media session:
+    /// if no HEVC frame decodes, drop the media stream and resume the TCP
+    /// framebuffer so the remote screen still appears.
+    private func startMediaFallbackWatchdog() {
+        mediaFallbackTask?.cancel()
+        mediaFallbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard let self, !Task.isCancelled else { return }
+            guard self.videoFramesDecoded == 0 else { return }
+            Self.log.info("no HEVC frames decoded; falling back to the framebuffer")
+            self.session?.fallbackToFramebuffer()
+        }
+    }
+
+    /// Called on the main actor for each decoded HEVC frame.
+    private func didDecodeVideoFrame(_ pixelBuffer: CVPixelBuffer) {
+        pendingVideoFrame = pixelBuffer
+        videoFramesDecoded += 1
+        if videoFramesDecoded == 1 || videoFramesDecoded % 60 == 0 {
+            Self.log.info(
+                "video frames decoded: \(self.videoFramesDecoded, privacy: .public)"
+            )
+        }
+        onVideoFrame?()
     }
 
     /// Type text from the on-screen keyboard as key down/up pairs. Any latched
@@ -338,6 +373,8 @@ final class PortalSessionModel {
                 // the failure on screen instead of replacing it with the
                 // generic "Session ended" view.
                 softwareKeyboardVisible = false
+                mediaFallbackTask?.cancel()
+                mediaFallbackTask = nil
                 endAppSwitcher()
                 if case .failed = phase {
                     break
@@ -395,6 +432,8 @@ final class PortalSessionModel {
         case .error(let message):
             lastError = message
             softwareKeyboardVisible = false
+            mediaFallbackTask?.cancel()
+            mediaFallbackTask = nil
             endAppSwitcher()
             phase = .failed(message)
             Self.log.error("session error: \(message, privacy: .public)")

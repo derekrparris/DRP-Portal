@@ -249,6 +249,9 @@ enum Command {
     },
     CutText(String),
     Refresh,
+    /// Drop the adaptive media stream and resume the High Performance TCP
+    /// framebuffer.
+    FallbackToFramebuffer,
     Resize {
         width: u16,
         height: u16,
@@ -345,6 +348,12 @@ impl PortalSession {
 
     pub fn request_refresh(&self) {
         let _ = self.commands.send(Command::Refresh);
+    }
+
+    /// Drop the adaptive media stream and resume the High Performance TCP
+    /// framebuffer when video does not decode.
+    pub fn fallback_to_framebuffer(&self) {
+        let _ = self.commands.send(Command::FallbackToFramebuffer);
     }
 
     pub fn disconnect(&self) {
@@ -501,6 +510,11 @@ async fn run_session(
                 Command::Refresh => {
                     let _ = session.request_refresh().await;
                 }
+                Command::FallbackToFramebuffer => {
+                    log::warn!("falling back to the High Performance framebuffer");
+                    media = None;
+                    let _ = session.fallback_to_framebuffer().await;
+                }
                 Command::Disconnect => {
                     let _ = session.disconnect().await;
                     listener.on_event(SessionEventFfi::State {
@@ -626,9 +640,8 @@ async fn run_session(
                     drp_session::media_session::MediaEvent::Stalled(message) => {
                         // UDP media did not arrive: drop the media session and ask
                         // the Mac for the High Performance TCP framebuffer again.
-                        listener.on_event(SessionEventFfi::Error {
-                            message: format!("media stalled: {message}"),
-                        });
+                        // This is a degradation, not a failed session, so stay streaming.
+                        log::warn!("media stalled: {message}; falling back to framebuffer");
                         media = None;
                         let _ = session.fallback_to_framebuffer().await;
                     }

@@ -245,6 +245,10 @@ pub struct Session {
     /// 0 = push as fast as the Mac captures (the framebuffer is the picture in
     /// the Phase 4 path); Phase 5 media switches to the 1 s media interval.
     push_interval_us: u32,
+    /// True when `0x09` AutoFrameBufferUpdate has been sent and the Mac is
+    /// pushing updates on its own (Apple 003.889 in both Standard and High
+    /// Performance modes). While armed, no incremental `0x03` poll is needed.
+    apple_auto_update: bool,
 }
 
 impl Session {
@@ -286,6 +290,7 @@ impl Session {
             high_performance: false,
             content_key: None,
             push_interval_us: apple::PUSH_INTERVAL_STANDARD_US,
+            apple_auto_update: false,
         };
 
         let handshake_timeout = Duration::from_secs(20);
@@ -543,6 +548,7 @@ impl Session {
                 height,
             ))
             .await?;
+            self.apple_auto_update = true;
             self.write_all(&messages::framebuffer_update_request(
                 false, 0, 0, width, height,
             ))
@@ -553,6 +559,20 @@ impl Session {
                 .await?;
             self.write_all(&messages::set_encodings(&options.encodings))
                 .await?;
+            // Apple's viewer also arms the sender at interval 0 in Standard
+            // mode. Without 0x09 the Mac sends one update per request, and
+            // this client would stop after the first frame.
+            if matches!(version, ProtocolVersion::Apple3_889) {
+                self.write_all(&apple::auto_framebuffer_update(
+                    self.push_interval_us,
+                    0,
+                    0,
+                    width,
+                    height,
+                ))
+                .await?;
+                self.apple_auto_update = true;
+            }
             self.write_all(&messages::framebuffer_update_request(
                 false, 0, 0, width, height,
             ))
@@ -868,6 +888,16 @@ impl Session {
                 if saw_frame {
                     self.events.push(SessionEvent::Frame);
                 }
+                if !self.apple_auto_update {
+                    // Standard RFB servers send one update per request: ask
+                    // for the next incremental update once this one is read.
+                    let w = self.framebuffer.width() as u16;
+                    let h = self.framebuffer.height() as u16;
+                    if w > 0 && h > 0 {
+                        self.write_all(&messages::framebuffer_update_request(true, 0, 0, w, h))
+                            .await?;
+                    }
+                }
             }
             messages::s2c::SET_COLOUR_MAP_ENTRIES => {
                 let _pad = self.read_u8().await?;
@@ -997,6 +1027,16 @@ impl Session {
             encoding::DESKTOP_SIZE => {
                 self.framebuffer.resize(rect.width, rect.height);
                 self.events.push(SessionEvent::Resize(h.width, h.height));
+                if self.apple_auto_update {
+                    self.write_all(&apple::auto_framebuffer_update(
+                        self.push_interval_us,
+                        0,
+                        0,
+                        h.width,
+                        h.height,
+                    ))
+                    .await?;
+                }
                 self.write_all(&messages::framebuffer_update_request(
                     false, 0, 0, h.width, h.height,
                 ))
@@ -1532,6 +1572,7 @@ impl Session {
             h,
         ))
         .await?;
+        self.apple_auto_update = true;
         self.write_all(&messages::framebuffer_update_request(false, 0, 0, w, h))
             .await?;
         Ok(())

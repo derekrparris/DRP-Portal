@@ -276,7 +276,15 @@ quick tap switches to the previous app, and the chord ends on disconnect,
 backgrounding or error. Command maps to X11 `Super_L`/`Super_R` (X11 `Meta_L`
 is not Command on macOS Screen Sharing), fixing sticky ⌘, UIKeyCommand chords,
 software-keyboard ⌘ shortcuts and the app switcher. The app switcher is a
-UIKit button that holds Command for at least 75 ms before release.
+UIKit button that holds Command for at least 75 ms before release. Also:
+continuous display fixes — Apple 003.889 Standard sessions arm `0x09`
+AutoFrameBufferUpdate at interval 0 like Apple's viewer, non-Apple Standard
+servers get an incremental `0x03` update request after every FramebufferUpdate,
+the renderer drains tiles/cursor/video queued before `MetalCanvasView` exists
+and no longer discards pending tiles when it creates the texture, decoded HEVC
+frames hop to the main actor, media stalls fall back to the HP framebuffer
+without failing the session, and a 4 s watchdog calls the new
+`PortalSession.fallback_to_framebuffer()` when no HEVC frame decodes.
 **Remaining:** external display, localization, export-compliance review,
 TestFlight.
 

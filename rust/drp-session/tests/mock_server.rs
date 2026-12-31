@@ -196,3 +196,186 @@ async fn zrle_and_zlib_use_separate_deflate_streams() {
     assert_eq!(&session.framebuffer.pixels()[..4], &[90, 80, 70, 255]);
     let _ = server.await;
 }
+
+/// Read one complete client-to-server RFB message from the socket.
+async fn read_client_message(sock: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+    let mut kind = [0u8; 1];
+    sock.read_exact(&mut kind).await.unwrap();
+    let kind = kind[0];
+    let body_len = match kind {
+        // SetPixelFormat: 3 pad + 16 pixel format
+        0 => 19,
+        // SetEncodings: 1 pad + u16 count + count * 4
+        2 => {
+            let mut rest = [0u8; 3];
+            sock.read_exact(&mut rest).await.unwrap();
+            let count = u16::from_be_bytes([rest[1], rest[2]]) as usize;
+            count * 4
+        }
+        // FramebufferUpdateRequest: incremental + x + y + w + h
+        3 => 9,
+        // KeyEvent: down + pad + keysym
+        4 => 7,
+        // PointerEvent: buttons + x + y
+        5 => 5,
+        // ClientCutText: 3 pad + u32 length + text
+        6 => {
+            let mut head = [0u8; 7];
+            sock.read_exact(&mut head).await.unwrap();
+            u32::from_be_bytes([head[3], head[4], head[5], head[6]]) as usize
+        }
+        // AutoFrameBufferUpdate: pad + version + interval + x + y + w + h
+        9 => 15,
+        other => panic!("unexpected client message {other:#04x}"),
+    };
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
+        sock.read_exact(&mut body).await.unwrap();
+    }
+    (kind, body)
+}
+
+/// A one-rectangle, one-pixel raw update.
+fn one_pixel_update() -> Vec<u8> {
+    let mut msg = Writer::new();
+    msg.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+    msg.u16(0).u16(0).u16(1).u16(1).i32(encoding::RAW);
+    msg.bytes(&[1, 2, 3, 255]);
+    msg.into_vec()
+}
+
+#[tokio::test]
+async fn standard_server_polls_the_next_update_incrementally() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut banner = [0u8; 12];
+        sock.read_exact(&mut banner).await.unwrap();
+        sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
+        let mut selector = [0u8; 1];
+        sock.read_exact(&mut selector).await.unwrap();
+        let mut shared = [0u8; 1];
+        sock.read_exact(&mut shared).await.unwrap();
+        let mut w = Writer::new();
+        w.u16(4).u16(4);
+        PixelFormat::BGRA8888.encode(&mut w);
+        w.u32_string("Mock Mac");
+        sock.write_all(&w.into_vec()).await.unwrap();
+
+        // SetPixelFormat, SetEncodings, initial non-incremental FBUR.
+        assert_eq!(read_client_message(&mut sock).await.0, 0);
+        assert_eq!(read_client_message(&mut sock).await.0, 2);
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3, "initial FramebufferUpdateRequest");
+        assert_eq!(body[0], 0, "initial request is non-incremental");
+
+        // Each standard-RFB update must make the client ask for the next one.
+        for _ in 0..2 {
+            sock.write_all(&one_pixel_update()).await.unwrap();
+            let (kind, body) = read_client_message(&mut sock).await;
+            assert_eq!(kind, 3, "incremental FramebufferUpdateRequest");
+            assert_eq!(body[0], 1, "follow-up request is incremental");
+            assert_eq!(&body[1..9], &[0, 0, 0, 0, 0, 4, 0, 4]);
+        }
+        // Keep the socket open briefly so the client can finish reading.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    });
+
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        transport: TransportKind::Tcp,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    let mut frames = 0;
+    for _ in 0..10 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        frames += session
+            .take_events()
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Frame))
+            .count();
+        if frames >= 2 {
+            break;
+        }
+    }
+    assert_eq!(frames, 2);
+    server.await.expect("server task");
+}
+
+#[tokio::test]
+async fn apple_standard_mode_arms_auto_framebuffer_update() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"RFB 003.889\n").await.unwrap();
+        let mut banner = [0u8; 12];
+        sock.read_exact(&mut banner).await.unwrap();
+        sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
+        let mut selector = [0u8; 1];
+        sock.read_exact(&mut selector).await.unwrap();
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
+        let mut shared = [0u8; 1];
+        sock.read_exact(&mut shared).await.unwrap();
+        assert_eq!(shared[0], 0x81, "Apple 003.889 ClientInit");
+        let mut w = Writer::new();
+        w.u16(4).u16(4);
+        PixelFormat::BGRA8888.encode(&mut w);
+        w.u32_string("Mock Mac");
+        sock.write_all(&w.into_vec()).await.unwrap();
+
+        assert_eq!(read_client_message(&mut sock).await.0, 0);
+        assert_eq!(read_client_message(&mut sock).await.0, 2);
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 0x09, "AutoFrameBufferUpdate in Standard mode");
+        assert_eq!(body[0], 0, "AutoFrameBufferUpdate pad");
+        assert_eq!(&body[1..3], &[0, 1], "AutoFrameBufferUpdate version");
+        assert_eq!(&body[3..7], &0u32.to_be_bytes(), "push interval 0 us");
+        assert_eq!(&body[7..15], &[0, 0, 0, 0, 0, 4, 0, 4]);
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3, "initial FramebufferUpdateRequest");
+        assert_eq!(body[0], 0, "initial request is non-incremental");
+
+        // With the server pushing updates, the client must not poll with 0x03.
+        sock.write_all(&one_pixel_update()).await.unwrap();
+        let mut extra = [0u8; 16];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(250), sock.read(&mut extra))
+                .await;
+        assert!(got.is_err(), "client must not poll while 0x09 is armed");
+    });
+
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        transport: TransportKind::Tcp,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    let mut got_frame = false;
+    for _ in 0..10 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        if session
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Frame))
+        {
+            got_frame = true;
+            break;
+        }
+    }
+    assert!(got_frame);
+    server.await.expect("server task");
+}

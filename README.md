@@ -19,7 +19,11 @@ add-host flow, a Metal framebuffer + cursor renderer, and touch input
 `0x1c` MediaStreamOptions offer, RFC 3711 SRTP (AES-256-CM + HMAC-SHA1-80),
 HEVC over RTP (Apple's DONL variant) and AAC-ELD depacketization, a UDP media
 session (direct or through tsnet's SOCKS5 UDP ASSOCIATE), and Swift
-VideoToolbox/AudioToolbox decoders. Phase 6 adds hardware-keyboard input
+VideoToolbox/AudioToolbox decoders. Standard 003.889 sessions arm Apple's
+`0x09` push updates (other RFB servers get incremental `0x03` polling), the
+renderer drains the first update even if it arrives before the Metal view
+exists, and High Performance falls back to its TCP framebuffer when HEVC
+video does not decode. Phase 6 adds hardware-keyboard input
 (USB-HID → X11 keysym table, `pressesBegan`/`UIKeyCommand` capture, sticky
 modifier bar), an on-screen software keyboard that pops up when tapping the
 remote screen and toggles from the session toolbar, a hold-to-cycle `⌘⇥` app

@@ -34,11 +34,20 @@ struct MetalCanvasView: UIViewRepresentable {
         model.onVideoFrame = { [weak coordinator = context.coordinator] in
             coordinator?.consumeVideoFrame(from: model)
         }
+        // Tiles or frames can arrive between the streaming state and the
+        // creation of this view; drain them now rather than waiting for the
+        // next update (which a standard RFB server may never send).
+        context.coordinator.consumeTiles(from: model)
+        context.coordinator.consumeCursor(from: model)
+        context.coordinator.consumeVideoFrame(from: model)
         return view
     }
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.model = model
+        context.coordinator.consumeTiles(from: model)
+        context.coordinator.consumeCursor(from: model)
+        context.coordinator.consumeVideoFrame(from: model)
     }
 }
 
@@ -52,6 +61,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var textureWidth = 0
     private var textureHeight = 0
     private var pending: [TileUpdateFfi] = []
+    /// Framebuffer size the queued tiles belong to, so stale tiles from a
+    /// previous size are dropped instead of written over the new texture.
+    private var pendingSize = CGSize.zero
     private let lock = NSLock()
     weak var model: PortalSessionModel?
 
@@ -83,16 +95,23 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// Called on the main actor when the Rust core delivers dirty tiles.
+    @MainActor
     func consumeTiles(from model: PortalSessionModel) {
         let tiles = model.pendingTiles
         guard !tiles.isEmpty else { return }
         model.pendingTiles.removeAll(keepingCapacity: true)
+        let size = CGSize(width: model.desktopWidth, height: model.desktopHeight)
         lock.lock()
+        if pendingSize != size {
+            pending.removeAll(keepingCapacity: true)
+            pendingSize = size
+        }
         pending.append(contentsOf: tiles)
         lock.unlock()
     }
 
     /// Called on the main actor when the Rust core delivers a cursor shape.
+    @MainActor
     func consumeCursor(from model: PortalSessionModel) {
         guard let cursor = model.cursor else { return }
         lock.lock()
@@ -100,7 +119,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
-    /// Called when VideoToolbox delivers a decoded HEVC frame.
+    /// Called on the main actor when VideoToolbox delivers a decoded HEVC frame.
+    @MainActor
     func consumeVideoFrame(from model: PortalSessionModel) {
         guard let frame = model.pendingVideoFrame else { return }
         model.pendingVideoFrame = nil
@@ -180,9 +200,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             texture = device.makeTexture(descriptor: descriptor)
             textureWidth = width
             textureHeight = height
-            lock.lock()
-            pending.removeAll()
-            lock.unlock()
         }
     }
 
@@ -210,10 +227,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         } else {
             ensureTexture(width: modelWidth, height: modelHeight)
 
-            // Upload dirty tiles.
+            // Upload dirty tiles (only those for the current framebuffer size).
             lock.lock()
-            let tiles = pending
-            pending.removeAll(keepingCapacity: true)
+            let tiles: [TileUpdateFfi]
+            if pendingSize == contentSize {
+                tiles = pending
+                pending.removeAll(keepingCapacity: true)
+            } else {
+                pending.removeAll(keepingCapacity: true)
+                tiles = []
+            }
             lock.unlock()
             if let texture, !tiles.isEmpty {
                 for tile in tiles {
