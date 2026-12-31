@@ -19,6 +19,49 @@ pub use tailscale::{TailscaleErrorFfi, TailscaleManager, TailscalePeerFfi, Tails
 
 uniffi::setup_scaffolding!();
 
+/// Routes Rust `log` records to stderr, which the Xcode console shows. Default
+/// level is `info`; `RUST_LOG=debug|trace|warn|error|off` overrides it.
+pub(crate) fn init_logging() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let level = match std::env::var("RUST_LOG") {
+            Ok(v) if v.eq_ignore_ascii_case("trace") => log::LevelFilter::Trace,
+            Ok(v) if v.eq_ignore_ascii_case("debug") => log::LevelFilter::Debug,
+            Ok(v) if v.eq_ignore_ascii_case("warn") => log::LevelFilter::Warn,
+            Ok(v) if v.eq_ignore_ascii_case("error") => log::LevelFilter::Error,
+            Ok(v) if v.eq_ignore_ascii_case("off") => log::LevelFilter::Off,
+            _ => log::LevelFilter::Info,
+        };
+        if log::set_logger(&STDERR_LOGGER).is_ok() {
+            log::set_max_level(level);
+        }
+    });
+}
+
+struct StderrLogger;
+
+static STDERR_LOGGER: StderrLogger = StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!(
+                "[{}] {}: {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// How to reach the remote host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TransportConfig {
@@ -224,6 +267,7 @@ impl PortalSession {
     /// Connect and start streaming. Events arrive on `listener`.
     #[uniffi::constructor]
     pub fn connect(options: ConnectOptionsFfi, listener: Box<dyn SessionListener>) -> Arc<Self> {
+        init_logging();
         let listener: Arc<dyn SessionListener> = Arc::from(listener);
         let (tx, rx) = channel::<Command>();
         let session = Arc::new(Self { commands: tx });
@@ -366,6 +410,7 @@ async fn run_session(
     let mut session = match Session::connect(&opts).await {
         Ok(s) => s,
         Err(e) => {
+            log::error!("session connect failed: {e}");
             listener.on_event(SessionEventFfi::Error {
                 message: e.to_string(),
             });
@@ -488,6 +533,7 @@ async fn run_session(
                     return;
                 }
                 Err(e) => {
+                    log::error!("session message error: {e}");
                     listener.on_event(SessionEventFfi::Error {
                         message: e.to_string(),
                     });
@@ -642,6 +688,7 @@ pub fn protocol_version() -> String {
 /// actor.
 #[uniffi::export]
 pub fn probe(options: ConnectOptionsFfi) -> Result<SessionInfoFfi, ProbeError> {
+    init_logging();
     let opts = to_connect_options(&options);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

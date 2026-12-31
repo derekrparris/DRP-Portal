@@ -498,6 +498,7 @@ dependencies = [
  "drp-session",
  "drp-tailscale",
  "drp-tailscale-testkit",
+ "log",
  "tempfile",
  "thiserror",
  "tokio",

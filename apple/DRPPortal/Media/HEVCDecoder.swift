@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import DRPFFI
 import Foundation
+import OSLog
 import VideoToolbox
 
 /// VideoToolbox HEVC decoder for the Adaptive media stream.
@@ -17,6 +18,8 @@ import VideoToolbox
 /// (decode and invalidate both hop onto it), so the class is safe to capture
 /// in the `@Sendable` queue closures.
 final class HEVCDecoder: @unchecked Sendable {
+    private static let log = Logger(subsystem: "com.drp.portal", category: "video")
+
     /// Called on the decoder's queue with each decoded frame.
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
 
@@ -103,7 +106,7 @@ final class HEVCDecoder: @unchecked Sendable {
             blockBufferOut: &blockBuffer
         )
         guard status == kCMBlockBufferNoErr, let blockBuffer else {
-            lastError = "CMBlockBufferCreateWithMemoryBlock failed: \\(status)"
+            fail("CMBlockBufferCreateWithMemoryBlock failed: \(status)")
             return
         }
         payload.withUnsafeBytes { raw in
@@ -131,7 +134,7 @@ final class HEVCDecoder: @unchecked Sendable {
             sampleBufferOut: &sampleBuffer
         )
         guard sampleStatus == noErr, let sampleBuffer else {
-            lastError = "CMSampleBufferCreateReady failed: \\(sampleStatus)"
+            fail("CMSampleBufferCreateReady failed: \(sampleStatus)")
             return
         }
 
@@ -141,7 +144,7 @@ final class HEVCDecoder: @unchecked Sendable {
         ) { [weak self] status, flags, imageBuffer, pts, _ in
             guard let self else { return }
             if status != noErr {
-                self.lastError = "VTDecompressionSessionDecodeFrame: \\(status) flags \\(flags.rawValue)"
+                self.fail("VTDecompressionSessionDecodeFrame: \(status) flags \(flags.rawValue)")
                 return
             }
             if let imageBuffer {
@@ -150,7 +153,7 @@ final class HEVCDecoder: @unchecked Sendable {
             }
         }
         if decodeStatus != noErr {
-            lastError = "VTDecompressionSessionDecodeFrame call failed: \\(decodeStatus)"
+            fail("VTDecompressionSessionDecodeFrame call failed: \(decodeStatus)")
             if isKeyframe {
                 // A failed keyframe may mean the session is stale; rebuild next time.
                 rebuildSessionIfPossible()
@@ -177,7 +180,7 @@ final class HEVCDecoder: @unchecked Sendable {
             }
         }
         guard status == noErr, let description else {
-            lastError = "CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: \\(status)"
+            fail("CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: \(status)")
             return
         }
         if let session {
@@ -200,11 +203,16 @@ final class HEVCDecoder: @unchecked Sendable {
             decompressionSessionOut: &newSession
         )
         guard sessionStatus == noErr, let newSession else {
-            lastError = "VTDecompressionSessionCreate failed: \\(sessionStatus)"
+            fail("VTDecompressionSessionCreate failed: \(sessionStatus)")
             return
         }
         self.formatDescription = description
         self.session = newSession
+    }
+
+    private func fail(_ message: String) {
+        lastError = message
+        Self.log.error("\(message, privacy: .public)")
     }
 
     /// Split length-prefixed NAL units (4-byte big-endian lengths).

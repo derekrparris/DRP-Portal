@@ -15,6 +15,7 @@ crate-type = ["staticlib", "lib"]
 drp-protocol = { path = "../drp-protocol", version = "0.1.0" }
 drp-session = { path = "../drp-session", version = "0.1.0" }
 drp-tailscale = { path = "../drp-tailscale", version = "0.1.0" }
+log.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi.workspace = true

@@ -301,6 +301,15 @@ impl Session {
         session
             .events
             .push(SessionEvent::State(SessionState::Streaming));
+        if let Some(info) = &session.info {
+            log::info!(
+                "connected: protocol {:?}, auth {}, desktop {}x{}",
+                info.protocol,
+                info.auth_method.name(),
+                info.server.width,
+                info.server.height
+            );
+        }
         Ok(session)
     }
 

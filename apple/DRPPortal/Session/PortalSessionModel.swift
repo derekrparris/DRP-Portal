@@ -3,11 +3,13 @@ import CoreVideo
 import DRPFFI
 import Foundation
 import Observation
+import OSLog
 
 /// Observable bridge between SwiftUI and the Rust `PortalSession`.
 @MainActor
 @Observable
 final class PortalSessionModel {
+    private static let log = Logger(subsystem: "com.drp.portal", category: "session")
     enum Phase: Equatable {
         case idle
         case connecting
@@ -59,12 +61,17 @@ final class PortalSessionModel {
 
     private var session: PortalSession?
     private var listener: Listener?
+    private var firstTilesLogged = false
 
     func connect(host: Host, password: String) {
         disconnect()
         phase = .connecting
         lastError = nil
         supportsGestures = false
+        firstTilesLogged = false
+        Self.log.info(
+            "connect: transport=\(host.transport.rawValue, privacy: .public) quality=\(host.quality.rawValue, privacy: .public) auth=\(host.authMode.rawValue, privacy: .public) hasPassword=\(!password.isEmpty, privacy: .public)"
+        )
 
         // A Tailscale-transport host needs the embedded node: start it if it
         // is not running yet (it begins the login flow and exposes AuthURL).
@@ -76,6 +83,7 @@ final class PortalSessionModel {
             if !tailscale.isRunning {
                 lastError = "Sign in to Tailscale first (Tailscale button on the host list)."
                 phase = .failed(lastError ?? "")
+                Self.log.error("connect failed: Tailscale node is not running")
                 return
             }
         }
@@ -95,6 +103,11 @@ final class PortalSessionModel {
             guard let self else { return }
             self.pendingVideoFrame = pixelBuffer
             self.videoFramesDecoded += 1
+            if self.videoFramesDecoded == 1 || self.videoFramesDecoded % 60 == 0 {
+                Self.log.info(
+                    "video frames decoded: \(self.videoFramesDecoded, privacy: .public)"
+                )
+            }
             self.onVideoFrame?()
         }
         // Decoded AAC-ELD PCM goes to the audio player.
@@ -206,14 +219,21 @@ final class PortalSessionModel {
         session?.requestRefresh()
     }
 
-    private func handle(_ event: SessionEventFfi) {
+    func handle(_ event: SessionEventFfi) {
         switch event {
         case .state(let state):
             switch state {
             case .streaming:
                 phase = .streaming
             case .closed:
-                if phase != .failed("") { phase = .closed }
+                // An error event arrives right before the closed state: keep
+                // the failure on screen instead of replacing it with the
+                // generic "Session ended" view.
+                if case .failed = phase {
+                    break
+                }
+                phase = .closed
+                Self.log.info("session closed")
             case .connecting, .authenticating, .negotiating, .resolving, .reconnecting:
                 phase = .connecting
             case .idle:
@@ -225,28 +245,47 @@ final class PortalSessionModel {
             desktopHeight = Int(info.height)
             authMethod = info.authMethod
             supportsGestures = info.supportsGestures
+            Self.log.info(
+                "session info: protocol=\(info.protocol, privacy: .public) auth=\(info.authMethod, privacy: .public) desktop=\(info.width)x\(info.height) gestures=\(info.supportsGestures, privacy: .public)"
+            )
         case .tiles(let tiles, let width, let height):
             desktopWidth = Int(width)
             desktopHeight = Int(height)
+            if !firstTilesLogged {
+                firstTilesLogged = true
+                Self.log.info(
+                    "first tiles: count=\(tiles.count, privacy: .public) size=\(width)x\(height, privacy: .public)"
+                )
+            }
             pendingTiles.append(contentsOf: tiles)
             onTiles?()
         case .resize(let width, let height):
             desktopWidth = Int(width)
             desktopHeight = Int(height)
+            Self.log.info("resize: \(width)x\(height)")
         case .cursor(let cursor):
             self.cursor = cursor
             onCursor?()
-        case .videoAccessUnit(let data, let timestamp, _, let isKeyframe):
+        case .videoAccessUnit(let data, let timestamp, let ssrc, let isKeyframe):
             videoAccessUnits += 1
+            if videoAccessUnits == 1 {
+                Self.log.info(
+                    "first video access unit: bytes=\(data.count, privacy: .public) keyframe=\(isKeyframe, privacy: .public) ssrc=\(ssrc, privacy: .public)"
+                )
+            }
             videoDecoder.decode(data: data, timestamp: timestamp, isKeyframe: isKeyframe)
         case .audioFrame(let data, _, _):
             audioFrames += 1
+            if audioFrames == 1 {
+                Self.log.info("first audio frame: bytes=\(data.count, privacy: .public)")
+            }
             audioDecoder.decode(data: data)
         case .bell, .clipboard:
             break
         case .error(let message):
             lastError = message
             phase = .failed(message)
+            Self.log.error("session error: \(message, privacy: .public)")
         }
     }
 

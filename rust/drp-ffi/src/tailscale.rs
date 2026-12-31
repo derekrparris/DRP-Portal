@@ -139,6 +139,7 @@ impl TailscaleManager {
         state_dir: String,
         control_url: Option<String>,
     ) -> Result<TailscaleStatusFfi, TailscaleErrorFfi> {
+        crate::init_logging();
         let mut st = self.state.lock().map_err(|_| TailscaleErrorFfi::Failed {
             message: "tailscale manager lock poisoned".into(),
         })?;
@@ -160,7 +161,11 @@ impl TailscaleManager {
         config.auth_key = st.auth_key.clone();
 
         let node = Node::new(config)?;
-        let _ = node.set_log_discard();
+        // tsnet is very chatty; keep it quiet unless DRP_TS_LOG is set, in
+        // which case its default logger writes to stderr (Xcode console).
+        if std::env::var_os("DRP_TS_LOG").is_none() {
+            let _ = node.set_log_discard();
+        }
         node.start()?;
         transport::set_tailscale_node(node.clone());
         let status = node.status()?;
