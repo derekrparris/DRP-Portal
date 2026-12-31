@@ -25,8 +25,10 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cargo test --workspace --manifest-path rust/Cargo.toml
 
 # Apple
-brew install xcodegen
-cd apple && xcodegen generate
+# apple/DRPPortal.xcodeproj is checked in and is the source of truth for
+# targets, files, signing and version settings. New Swift files are picked up
+# from the synchronized folders (DRPPortal/, DRPPortalTests/).
+cd apple
 xcodebuild -project DRPPortal.xcodeproj -scheme DRPPortal \
   -destination 'generic/platform=iOS Simulator' build
 ```

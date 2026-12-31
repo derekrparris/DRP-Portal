@@ -58,8 +58,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.27'
-      - name: Install XcodeGen
-        run: brew install xcodegen
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app
       - name: Build libtailscale xcframework
@@ -68,9 +66,6 @@ jobs:
         run: bash scripts/gen-bindings.sh
       - name: Build Rust xcframework
         run: bash scripts/build-rust-xcframework.sh
-      - name: Generate Xcode project
-        working-directory: apple
-        run: xcodegen generate
       - name: Build for simulator
         working-directory: apple
         run: |

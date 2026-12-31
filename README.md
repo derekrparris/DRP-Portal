@@ -42,7 +42,7 @@ and the app's privacy manifest. See [`docs/plan.md`](docs/plan.md).
 | `docs/adr/` | Architecture decision records |
 | `docs/provenance.md` | Third-party references consulted (clean-room log) |
 | `rust/` | `drp-protocol`, `drp-session`, `drp-tailscale`, `drp-ffi`, `drp-cli` |
-| `apple/` | SwiftUI app (XcodeGen `project.yml`), local SwiftPM packages |
+| `apple/` | SwiftUI app (`DRPPortal.xcodeproj`, checked in), local SwiftPM packages |
 | `scripts/` | Build and validation scripts |
 | `vendor/` | Pinned third-party sources (libtailscale) |
 
@@ -65,8 +65,10 @@ cargo run -p drp-cli -- probe 192.168.1.20 --user derek --password '…' --high-
 cargo run -p drp-cli -- probe 100.64.0.1 --user derek --password '…' --tailscale --ts-state ./tailscale-state
 
 # Apple
-brew install xcodegen
-cd apple && xcodegen generate
+# apple/DRPPortal.xcodeproj is checked in and is the source of truth for
+# targets, files, signing and version settings. New Swift files are picked up
+# from the synchronized folders (DRPPortal/, DRPPortalTests/).
+cd apple
 xcodebuild -project DRPPortal.xcodeproj -scheme DRPPortal \
   -destination 'generic/platform=iOS Simulator' build CODE_SIGNING_ALLOWED=NO
 ```

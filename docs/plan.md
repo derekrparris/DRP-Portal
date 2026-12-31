@@ -199,7 +199,7 @@ DRP-Portal/
 ├── rust/ Cargo.toml (workspace)
 │   ├── drp-protocol/  drp-session/  drp-tailscale/  drp-ffi/  drp-cli/
 │   └── deny.toml
-├── apple/ project.yml (XcodeGen)  DRPPortal/  Packages/{DRPFFI,DRPRenderer,DRPMedia,DRPUI}/
+├── apple/ DRPPortal.xcodeproj (checked in, synchronized folders)  DRPPortal/  Packages/{DRPFFI,DRPRenderer,DRPMedia,DRPUI}/
 ├── vendor/ libtailscale/ (pinned commit, submodule or checksummed tarball)
 ├── scripts/ build-rust-xcframework.sh  build-tailscale.sh  validate-tailscale-xcframework.sh  gen-bindings.sh
 └── .github/workflows/ ci.yml  release.yml
@@ -209,7 +209,7 @@ DRP-Portal/
 
 ### Phase 0 — Foundation
 - `NOTICE`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/provenance.md`, ADRs (Rust core + UniFFI; **embedded tsnet via libtailscale**; clean-room policy; transport ownership; Tailscale login flow), SPDX headers, `.editorconfig`, `.gitignore`.
-- Rust workspace skeleton, `cargo-deny`, XcodeGen `project.yml`, CI (macOS runner: `cargo test/clippy/fmt`, `xcodebuild build` for simulator, `swiftlint`).
+- Rust workspace skeleton, `cargo-deny`, Xcode project `apple/DRPPortal.xcodeproj`, CI (macOS runner: `cargo test/clippy/fmt`, `xcodebuild build` for simulator, `swiftlint`).
 - **Exit:** CI green; placeholder app builds and launches on simulator.
 
 ### Phase 1 — RFB core + CLI harness (Rust)

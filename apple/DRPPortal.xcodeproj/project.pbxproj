@@ -1,0 +1,496 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		F1C961A2230D871671C6DB40 /* DRPFFI in Frameworks */ = {isa = PBXBuildFile; productRef = F1AA9EE7EE3D4126D60C188D /* DRPFFI */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		F96B3F1B8D4D35AC52009835 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 24B1365FFB928FDF59A205E2 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FA4FC2A6C6BBC45280013F98;
+			remoteInfo = DRPPortal;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		49C508C37F53DC4E4C854AE0 /* DRP Portal.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "DRP Portal.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		8DBF1871ACA783F5D09D0137 /* DRPPortalTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = DRPPortalTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		97561BA7B267AA3430B64290 /* DRPFFI */ = {isa = PBXFileReference; lastKnownFileType = folder; name = DRPFFI; path = Packages/DRPFFI; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		0C3E01EB0572670F24F0BA40 /* Exceptions for "DRPPortal" folder in "DRPPortal" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Resources/Info.plist,
+			);
+			target = FA4FC2A6C6BBC45280013F98 /* DRPPortal */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		96C59FC70284E8F642DA3232 /* DRPPortalTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = DRPPortalTests;
+			sourceTree = "<group>";
+		};
+		E83EEE244E7FDDE75E0297BF /* DRPPortal */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				0C3E01EB0572670F24F0BA40 /* Exceptions for "DRPPortal" folder in "DRPPortal" target */,
+			);
+			path = DRPPortal;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		6BD1A150D876A9B34C3C08A8 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F1C961A2230D871671C6DB40 /* DRPFFI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		22930FBA006F0A68CA654209 = {
+			isa = PBXGroup;
+			children = (
+				E83EEE244E7FDDE75E0297BF /* DRPPortal */,
+				96C59FC70284E8F642DA3232 /* DRPPortalTests */,
+				2D215EBC0569A83A623F8361 /* Packages */,
+				5EEE5045441DC996DED3F68B /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		2D215EBC0569A83A623F8361 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				97561BA7B267AA3430B64290 /* DRPFFI */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		5EEE5045441DC996DED3F68B /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				49C508C37F53DC4E4C854AE0 /* DRP Portal.app */,
+				8DBF1871ACA783F5D09D0137 /* DRPPortalTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		54E53C9BDC7A83CC26DD1C82 /* DRPPortalTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 78CCA8CFC451B7EBCDAEBA99 /* Build configuration list for PBXNativeTarget "DRPPortalTests" */;
+			buildPhases = (
+				BE9E0492F2709123C9D23CC5 /* Sources */,
+				1855AC89FC3731C5C9E06E71 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				31E621EDA1976BB2773B6039 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				96C59FC70284E8F642DA3232 /* DRPPortalTests */,
+			);
+			name = DRPPortalTests;
+			packageProductDependencies = (
+			);
+			productName = DRPPortalTests;
+			productReference = 8DBF1871ACA783F5D09D0137 /* DRPPortalTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		FA4FC2A6C6BBC45280013F98 /* DRPPortal */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8CD72C0F9774EEE8374BB1ED /* Build configuration list for PBXNativeTarget "DRPPortal" */;
+			buildPhases = (
+				AE2758E423C2D7C693F41A8B /* Sources */,
+				A4E04748EE751A6A5B81B83C /* Resources */,
+				6BD1A150D876A9B34C3C08A8 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				E83EEE244E7FDDE75E0297BF /* DRPPortal */,
+			);
+			name = DRPPortal;
+			packageProductDependencies = (
+				F1AA9EE7EE3D4126D60C188D /* DRPFFI */,
+			);
+			productName = DRPPortal;
+			productReference = 49C508C37F53DC4E4C854AE0 /* DRP Portal.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		24B1365FFB928FDF59A205E2 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					54E53C9BDC7A83CC26DD1C82 = {
+						DevelopmentTeam = RMY84Y8G7M;
+					};
+					FA4FC2A6C6BBC45280013F98 = {
+						DevelopmentTeam = RMY84Y8G7M;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 18927FF20AE8308169203447 /* Build configuration list for PBXProject "DRPPortal" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 22930FBA006F0A68CA654209;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				481F7EDC27969BB6CF5EC3EE /* XCLocalSwiftPackageReference "Packages/DRPFFI" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 5EEE5045441DC996DED3F68B /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				FA4FC2A6C6BBC45280013F98 /* DRPPortal */,
+				54E53C9BDC7A83CC26DD1C82 /* DRPPortalTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		1855AC89FC3731C5C9E06E71 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A4E04748EE751A6A5B81B83C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AE2758E423C2D7C693F41A8B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BE9E0492F2709123C9D23CC5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		31E621EDA1976BB2773B6039 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FA4FC2A6C6BBC45280013F98 /* DRPPortal */;
+			targetProxy = F96B3F1B8D4D35AC52009835 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		00FDA43D82DF79795F6ADCA2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.drp.portal.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/DRP Portal.app/DRP Portal";
+			};
+			name = Debug;
+		};
+		1FEFC2E5F023708CC67EDA6C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = RMY84Y8G7M;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		36A8B31C74D65A386A25DE3C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.drp.portal.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/DRP Portal.app/DRP Portal";
+			};
+			name = Release;
+		};
+		6732EBB3CBFA65AB206B5DA3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = RMY84Y8G7M;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		7FF0EF74EAD642C321036FFE /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = DRPPortal/Resources/DRPPortal.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 0.1.0;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = DRPPortal/Resources/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "DRP Portal";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = DRP.Portal;
+				PRODUCT_NAME = "DRP Portal";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		D32C0CC12FA76E24EF138039 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = DRPPortal/Resources/DRPPortal.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 0.1.0;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = DRPPortal/Resources/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "DRP Portal";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = DRP.Portal;
+				PRODUCT_NAME = "DRP Portal";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		18927FF20AE8308169203447 /* Build configuration list for PBXProject "DRPPortal" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1FEFC2E5F023708CC67EDA6C /* Debug */,
+				6732EBB3CBFA65AB206B5DA3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		78CCA8CFC451B7EBCDAEBA99 /* Build configuration list for PBXNativeTarget "DRPPortalTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00FDA43D82DF79795F6ADCA2 /* Debug */,
+				36A8B31C74D65A386A25DE3C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		8CD72C0F9774EEE8374BB1ED /* Build configuration list for PBXNativeTarget "DRPPortal" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7FF0EF74EAD642C321036FFE /* Debug */,
+				D32C0CC12FA76E24EF138039 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		481F7EDC27969BB6CF5EC3EE /* XCLocalSwiftPackageReference "Packages/DRPFFI" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/DRPFFI;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		F1AA9EE7EE3D4126D60C188D /* DRPFFI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DRPFFI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 24B1365FFB928FDF59A205E2 /* Project object */;
+}
