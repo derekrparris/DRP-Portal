@@ -9,9 +9,9 @@ import UIKit
 /// - double tap: double click
 /// - drag: left-button drag
 /// - two-finger tap: right click
-/// - two-finger drag: scroll wheel
+/// - two-finger drag: scroll wheel; pans the view while zoomed
 /// - long press then drag: click-and-drag (same as drag, but starts after hold)
-/// - pinch: Apple `0x17` Magnify, High Performance only
+/// - pinch: zoom the view in and out (clamped at fit)
 /// - rotate: Apple `0x17` Rotate, High Performance only
 /// - three-finger tap: Apple `0x17` Look Up, High Performance only
 struct RemoteInputView: UIViewRepresentable {
@@ -66,22 +66,27 @@ struct RemoteInputView: UIViewRepresentable {
         weak var view: UIView?
         private var leftDown = false
         private var lastScroll: CGPoint = .zero
-        private var lastPinchScale: CGFloat = 1
         private var lastRotation: CGFloat = 0
-        private var gesturesInstalled = false
+        private var pinchStartViewport: Viewport?
+        private var pinchInstalled = false
+        private var appleGesturesInstalled = false
 
         init(model: PortalSessionModel) { self.model = model }
 
-        /// Install the Apple `0x17` gesture recognizers once the session
-        /// reports support. Plain RFB sessions never get them, so pinch and
-        /// rotate cannot compete with two-finger scrolling.
+        /// Pinch is always installed: it zooms the local view. Rotate and Look
+        /// Up are Apple `0x17` gestures and are added once the session reports
+        /// support, so plain RFB sessions cannot mistake a two-finger motion
+        /// for them.
         func installGesturesIfNeeded(in view: UIView) {
-            guard model.supportsGestures, !gesturesInstalled else { return }
-            gesturesInstalled = true
+            if !pinchInstalled {
+                pinchInstalled = true
+                let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+                pinch.delegate = self
+                view.addGestureRecognizer(pinch)
+            }
 
-            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-            pinch.delegate = self
-            view.addGestureRecognizer(pinch)
+            guard model.supportsGestures, !appleGesturesInstalled else { return }
+            appleGesturesInstalled = true
 
             let rotate = UIRotationGestureRecognizer(target: self, action: #selector(handleRotate(_:)))
             rotate.delegate = self
@@ -93,18 +98,18 @@ struct RemoteInputView: UIViewRepresentable {
         }
 
         /// Map a point in view coordinates to framebuffer coordinates, honoring
-        /// the aspect-fit transform the renderer applies.
+        /// the aspect-fit + zoom/pan transform the renderer applies.
         private func remotePoint(_ point: CGPoint) -> (UInt16, UInt16)? {
             guard let view, view.bounds.width > 0, view.bounds.height > 0 else { return nil }
             let fbW = CGFloat(max(model.desktopWidth, 1))
             let fbH = CGFloat(max(model.desktopHeight, 1))
-            let fit = AspectFit.rect(
+            let shown = model.viewport.contentRect(
                 container: view.bounds.size,
                 content: CGSize(width: fbW, height: fbH)
             )
-            guard fit.width > 0, fit.height > 0 else { return nil }
-            let rx = (point.x - fit.minX) / fit.width * fbW
-            let ry = (point.y - fit.minY) / fit.height * fbH
+            guard shown.width > 0, shown.height > 0 else { return nil }
+            let rx = (point.x - shown.minX) / shown.width * fbW
+            let ry = (point.y - shown.minY) / shown.height * fbH
             guard rx >= 0, ry >= 0, rx < fbW, ry < fbH else { return nil }
             return (UInt16(rx), UInt16(ry))
         }
@@ -139,7 +144,7 @@ struct RemoteInputView: UIViewRepresentable {
         }
 
         @objc func handleScroll(_ g: UIPanGestureRecognizer) {
-            guard let (x, y) = remotePoint(g.location(in: view)) else { return }
+            guard let view else { return }
             switch g.state {
             case .began:
                 lastScroll = .zero
@@ -148,6 +153,13 @@ struct RemoteInputView: UIViewRepresentable {
                 let dx = t.x - lastScroll.x
                 let dy = t.y - lastScroll.y
                 lastScroll = t
+                // While zoomed, two fingers move the picture instead of
+                // sending wheel events to the Mac.
+                if model.viewport.isZoomed {
+                    model.panViewport(by: CGPoint(x: dx, y: dy), container: view.bounds.size)
+                    return
+                }
+                guard let (x, y) = remotePoint(g.location(in: view)) else { return }
                 // One wheel notch per ~12 points of travel. Natural scrolling
                 // (the default) moves the content with the fingers, so a
                 // downward drag scrolls the Mac's content down — the wheel
@@ -182,21 +194,34 @@ struct RemoteInputView: UIViewRepresentable {
             }
         }
 
-        /// Pinch → Apple `0x17` Magnify (kind 3).
+        /// Pinch zooms the local view around the pinch point, clamped to
+        /// 1×–12×; no gesture event goes to the Mac.
         @objc func handlePinch(_ g: UIPinchGestureRecognizer) {
-            guard model.supportsGestures,
-                  let phase = GestureMapping.phase(for: g.state),
-                  let (x, y) = remotePoint(g.location(in: view)) else { return }
-            let by = g.state == .began
-                ? 0
-                : GestureMapping.magnification(from: lastPinchScale, to: g.scale)
+            guard let view else { return }
             switch g.state {
-            case .ended, .cancelled, .failed:
-                lastPinchScale = 1
+            case .began:
+                pinchStartViewport = model.viewport
+            case .changed:
+                applyPinch(g, in: view)
+            case .ended:
+                applyPinch(g, in: view)
+                pinchStartViewport = nil
+            case .cancelled, .failed:
+                if let pinchStartViewport { model.viewport = pinchStartViewport }
+                pinchStartViewport = nil
             default:
-                lastPinchScale = g.scale
+                break
             }
-            model.sendMagnify(by: by, x: x, y: y, phase: phase, mask: GestureMapping.defaultMask)
+        }
+
+        private func applyPinch(_ g: UIPinchGestureRecognizer, in view: UIView) {
+            guard let pinchStartViewport else { return }
+            model.zoomViewport(
+                from: pinchStartViewport,
+                by: g.scale,
+                anchor: g.location(in: view),
+                container: view.bounds.size
+            )
         }
 
         /// Rotate → Apple `0x17` Rotate (kind 5).

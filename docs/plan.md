@@ -150,7 +150,7 @@ Frame path: **tile deltas only**; if profiling shows UniFFI copy overhead, add a
 - **Targets:** one app target, iPhone + iPad (universal), iOS 18.0+, Swift 6 strict concurrency, Observation.
 - **Modules (local SwiftPM packages):** `DRPFFI` (binary target + generated bindings), `DRPRenderer`, `DRPMedia`, `DRPUI`.
 - **Renderer:** `MTKView`/`CAMetalLayer`, one framebuffer texture (region uploads per dirty tile), separate cursor texture, `CADisplayLink` up to 120 Hz, aspect-fit + pan/zoom, external display scene support.
-- **Input:** direct touch (tap=click, drag=drag, two-finger tap=right-click, two-finger drag=scroll, long-press-drag=click-drag); trackpad mode (relative pointer, pinch/rotate/Look Up as Apple gesture events, Phase 6); hardware keyboard (`pressesBegan/Ended` + `UIKeyCommand` with `wantsPriorityOverSystemBehavior` for ⌘Q/⌘Space/⌘Tab, USB-HID → X11 keysym table, sticky modifier bar); `UIPointerInteraction` for iPad mouse/trackpad.
+- **Input:** direct touch (tap=click, drag=drag, two-finger tap=right-click, two-finger drag=scroll, pinch=view zoom, long-press-drag=click-drag); trackpad mode (relative pointer, rotate/Look Up as Apple gesture events, Phase 6); hardware keyboard (`pressesBegan/Ended` + `UIKeyCommand` with `wantsPriorityOverSystemBehavior` for ⌘Q/⌘Space/⌘Tab, USB-HID → X11 keysym table, sticky modifier bar); `UIPointerInteraction` for iPad mouse/trackpad.
 - **Clipboard:** `UIPasteboard` ↔ Apple pasteboard archive (`0x1f`/`0x0b`) in High Performance mode; `ClientCutText` in standard RFB; explicit user action only.
 - **Host store:** SwiftData `Host`; secrets in Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), optional Face ID gate.
 - **Tailscale UI:** `TailscaleSheet` — sign-in (opens `authURL` from `TailscaleManager.status()` in `ASWebAuthenticationSession`), node status pill (state, tailnet IP), sign-out; advanced: auth key, custom control URL.
@@ -240,7 +240,7 @@ DRP-Portal/
 - **Exit:** 60 fps HEVC video + audio on LAN and over Tailscale; clean fallback when UDP is blocked.
 
 ### Phase 6 — Polish & release
-- Trackpad gestures (pinch/rotate/Look Up as Apple gesture events), hardware-keyboard remap, external display, accessibility, localization, App Store assets, privacy manifest, export compliance, TestFlight, open-source release.
+- Trackpad mode (relative pointer, rotate/Look Up as Apple gesture events), hardware-keyboard remap, external display, accessibility, localization, App Store assets, privacy manifest, export compliance, TestFlight, open-source release.
 - Stretch: `0x3f3` MVS codec.
 
 **Done (2026-12-30):** hardware keyboard — USB-HID → X11 keysym table
@@ -255,13 +255,16 @@ licenses/attribution), "Test connection" probe (`drp-ffi::probe` + Add Host
 sheet), 1024×1024 opaque app icon, accessibility labels on the session
 toolbar, and CI fixes (validator SIGPIPE, cargo-deny on macOS, Swift 6
 concurrency errors on the CI Xcode).
-**Done (2026-12-31):** trackpad/touch gestures — Apple `0x17` GestureEvent
-builders for Magnify (kind 3, pinch), Rotate (kind 5, counter-clockwise
+**Done (2026-12-31):** trackpad/touch gestures and view zoom — Apple `0x17`
+GestureEvent builders for Magnify (kind 3, pinch), Rotate (kind 5, counter-clockwise
 degrees) and Look Up (kind 7) in `drp-protocol::apple`; session methods gated
 on the Mac's `0x17` capability (`Session::supports_gesture_events`);
 `SessionInfoFfi.supports_gestures` plus FFI commands; `GestureMapping` and
-`RemoteInputView` pinch / rotate / three-finger-tap recognizers (pinch and
-rotate recognize simultaneously); Settings footer documenting the gestures.
+`RemoteInputView` rotate / three-finger-tap recognizers (pinch and rotate
+recognize simultaneously); local `Viewport` zoom (pinch 1×–12× anchored at the
+pinch point, clamped so the framebuffer covers the view, two-finger pan while
+zoomed, pointer/cursor/renderer all mapped through the viewport, toolbar zoom
+percentage with tap-to-fit); Settings footer documenting the gestures.
 **Remaining:** external display, localization, export-compliance review,
 TestFlight.
 

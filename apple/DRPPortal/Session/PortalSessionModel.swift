@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import CoreGraphics
 import CoreVideo
 import DRPFFI
 import Foundation
@@ -26,6 +27,15 @@ final class PortalSessionModel {
     /// True when the Mac accepts Apple `0x17` gesture events (High
     /// Performance mode and the server's command bitmap lists `0x17`).
     private(set) var supportsGestures = false
+
+    /// Local zoom/pan over the aspect-fit remote screen. The renderer and
+    /// the touch input mapping both read it.
+    var viewport = Viewport()
+    var isZoomed: Bool { viewport.isZoomed }
+    /// Size of the remote framebuffer in pixels, for viewport geometry.
+    var contentSize: CGSize {
+        CGSize(width: max(desktopWidth, 1), height: max(desktopHeight, 1))
+    }
     private(set) var lastError: String?
     /// Latest remote cursor shape (hotspot + BGRA pixmap), or nil for the system cursor.
     @ObservationIgnored nonisolated(unsafe) var cursor: CursorUpdateFfi?
@@ -68,6 +78,7 @@ final class PortalSessionModel {
         phase = .connecting
         lastError = nil
         supportsGestures = false
+        viewport = Viewport()
         firstTilesLogged = false
         Self.log.info(
             "connect: transport=\(host.transport.rawValue, privacy: .public) quality=\(host.quality.rawValue, privacy: .public) auth=\(host.authMode.rawValue, privacy: .public) hasPassword=\(!password.isEmpty, privacy: .public)"
@@ -129,6 +140,7 @@ final class PortalSessionModel {
         videoDecoder.invalidate()
         audioDecoder.invalidate()
         audioPlayer.stop()
+        viewport = Viewport()
         needsReconnect = false
         phase = .closed
     }
@@ -147,6 +159,7 @@ final class PortalSessionModel {
         audioPlayer.stop()
         pendingTiles.removeAll()
         pendingVideoFrame = nil
+        viewport = Viewport()
         needsReconnect = true
         phase = .idle
     }
@@ -194,6 +207,27 @@ final class PortalSessionModel {
     /// since the previous event (`0.1` = ten percent larger).
     func sendMagnify(by: Double, x: UInt16, y: UInt16, phase: UInt64, mask: UInt64) {
         session?.magnifyEvent(by: by, x: x, y: y, phase: phase, mask: mask)
+    }
+
+    /// Scale the viewport relative to `base` (the viewport when the pinch
+    /// began), keeping the content under `anchor` fixed.
+    func zoomViewport(from base: Viewport, by scale: CGFloat, anchor: CGPoint, container: CGSize) {
+        viewport = base.zoomed(
+            to: base.scale * scale,
+            anchor: anchor,
+            container: container,
+            content: contentSize
+        )
+    }
+
+    /// Pan the zoomed view by a translation in view points.
+    func panViewport(by translation: CGPoint, container: CGSize) {
+        viewport = viewport.panned(by: translation, container: container, content: contentSize)
+    }
+
+    /// Return to the aspect-fit view.
+    func resetViewport() {
+        viewport = Viewport()
     }
 
     /// Apple `0x17` Rotate event; `degrees` is positive counter-clockwise.

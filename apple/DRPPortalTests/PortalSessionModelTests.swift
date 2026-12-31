@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import CoreGraphics
 import DRPFFI
 import Testing
 @testable import DRP_Portal
@@ -34,5 +35,57 @@ struct PortalSessionModelTests {
         #expect(model.supportsGestures)
         #expect(model.desktopWidth == 1920)
         #expect(model.desktopHeight == 1080)
+    }
+
+    @Test func viewportZoomsPansAndResetsOverTheFramebuffer() {
+        let model = PortalSessionModel()
+        model.handle(.info(info: SessionInfoFfi(
+            protocol: "Apple3_889",
+            authMethod: "apple-rsa-srp",
+            desktopName: "Mock Mac",
+            width: 1000,
+            height: 1000,
+            supportsGestures: false
+        )))
+        let container = CGSize(width: 500, height: 500)
+        model.zoomViewport(
+            from: model.viewport,
+            by: 2,
+            anchor: CGPoint(x: 250, y: 250),
+            container: container
+        )
+        #expect(model.isZoomed)
+        #expect(abs(model.viewport.scale - 2) < 1e-9)
+
+        let before = model.viewport.contentRect(container: container, content: model.contentSize)
+        model.panViewport(by: CGPoint(x: 50, y: 0), container: container)
+        let after = model.viewport.contentRect(container: container, content: model.contentSize)
+        #expect(abs(after.minX - before.minX - 50) < 0.001)
+
+        model.resetViewport()
+        #expect(!model.isZoomed)
+        #expect(model.viewport == Viewport())
+    }
+
+    @Test func disconnectResetsViewport() {
+        let model = PortalSessionModel()
+        model.handle(.info(info: SessionInfoFfi(
+            protocol: "Apple3_889",
+            authMethod: "apple-rsa-srp",
+            desktopName: "Mock Mac",
+            width: 1000,
+            height: 1000,
+            supportsGestures: false
+        )))
+        model.zoomViewport(
+            from: model.viewport,
+            by: 2,
+            anchor: CGPoint(x: 250, y: 250),
+            container: CGSize(width: 500, height: 500)
+        )
+        #expect(model.isZoomed)
+        model.disconnect()
+        #expect(!model.isZoomed)
+        #expect(model.viewport == Viewport())
     }
 }

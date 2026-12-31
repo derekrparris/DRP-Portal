@@ -83,6 +83,17 @@ struct SessionScreen: View {
             stickyModifier("command", keysym: Keysym.metaLeft, label: "Command")
             stickyModifier("shift", keysym: Keysym.shiftLeft, label: "Shift")
             Spacer()
+            if model.isZoomed {
+                Button {
+                    model.resetViewport()
+                } label: {
+                    Text("\(zoomPercent)%")
+                        .font(.caption.monospacedDigit())
+                }
+                .accessibilityLabel("Zoom to fit")
+                .accessibilityValue("\(zoomPercent) percent")
+                .accessibilityHint("Fits the remote screen to the view")
+            }
             Button {
                 model.requestRefresh()
             } label: { Image(systemName: "arrow.clockwise") }
@@ -96,6 +107,10 @@ struct SessionScreen: View {
         .padding(.vertical, 12)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.bottom, 24)
+    }
+
+    private var zoomPercent: Int {
+        Int((model.viewport.scale * 100).rounded())
     }
 
     /// A latched modifier: tap to hold it down on the Mac, tap again to let

@@ -193,6 +193,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         let modelWidth = model.desktopWidth
         let modelHeight = model.desktopHeight
+        let viewport = model.viewport
         var contentSize = CGSize(width: modelWidth, height: modelHeight)
 
         // A decoded media-stream frame (BGRA) replaces the framebuffer picture.
@@ -247,18 +248,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         descriptor.colorAttachments[0].loadAction = .clear
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         encoder.setRenderPipelineState(pipeline)
-        var clip = AspectFit.clipRect(container: view.drawableSize, content: contentSize)
+        var clip = AspectFit.clipRect(
+            rect: viewport.contentRect(container: view.drawableSize, content: contentSize),
+            container: view.drawableSize
+        )
         encoder.setVertexBytes(&clip, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
         // Draw the remote cursor shape at the last pointer position, inside the
-        // aspect-fit content rectangle.
+        // displayed (aspect-fit + zoom/pan) content rectangle.
         let drawableSize = view.drawableSize
         if let cursorPipeline, let cursorTexture, modelWidth > 0, modelHeight > 0,
            cursorWidth > 0, cursorHeight > 0,
            drawableSize.width > 0, drawableSize.height > 0 {
-            let fit = AspectFit.rect(container: drawableSize, content: contentSize)
+            let fit = viewport.contentRect(container: drawableSize, content: contentSize)
             let u0 = (CGFloat(model.pointerX) - cursorHotspot.x) / CGFloat(modelWidth)
             let v0 = (CGFloat(model.pointerY) - cursorHotspot.y) / CGFloat(modelHeight)
             let u1 = u0 + CGFloat(cursorWidth) / CGFloat(modelWidth)

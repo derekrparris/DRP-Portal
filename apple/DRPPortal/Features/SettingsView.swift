@@ -18,7 +18,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Input")
                 } footer: {
-                    Text("In High Performance sessions: pinch to zoom, rotate to turn, and tap with three fingers to Look Up.")
+                    Text("Pinch to zoom the view; drag with two fingers while zoomed to pan. In High Performance sessions: rotate to turn and tap with three fingers to Look Up.")
                 }
 
                 Section("Tailscale") {
