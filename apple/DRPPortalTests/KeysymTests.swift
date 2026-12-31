@@ -55,15 +55,24 @@ struct KeysymTests {
         #expect(Keysym.forHIDUsage(0xE0) == Keysym.controlLeft)
         #expect(Keysym.forHIDUsage(0xE1) == Keysym.shiftLeft)
         #expect(Keysym.forHIDUsage(0xE2) == Keysym.altLeft)
-        #expect(Keysym.forHIDUsage(0xE3) == Keysym.metaLeft)
+        #expect(Keysym.forHIDUsage(0xE3) == Keysym.superLeft)
         #expect(Keysym.forHIDUsage(0xE4) == Keysym.controlRight)
         #expect(Keysym.forHIDUsage(0xE5) == Keysym.shiftRight)
         #expect(Keysym.forHIDUsage(0xE6) == Keysym.altRight)
-        #expect(Keysym.forHIDUsage(0xE7) == Keysym.metaRight)
+        #expect(Keysym.forHIDUsage(0xE7) == Keysym.superRight)
         for usage in 0xE0...0xE7 {
             #expect(Keysym.isModifier(usage))
         }
         #expect(!Keysym.isModifier(0x04))
+    }
+
+    @Test func commandUsesTheSuperKeysyms() {
+        // macOS Screen Sharing maps X11 Super_L/Super_R to Command.
+        #expect(Keysym.superLeft == 0xFFEB)
+        #expect(Keysym.superRight == 0xFFEC)
+        #expect(Keysym.forHIDUsage(0xE3) == 0xFFEB)
+        #expect(Keysym.forHIDUsage(0xE7) == 0xFFEC)
+        #expect(Keysym.tab == 0xFF09)
     }
 
     @Test func keypadUsesTheKeypadKeysyms() {

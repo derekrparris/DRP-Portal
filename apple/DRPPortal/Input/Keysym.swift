@@ -20,10 +20,12 @@ enum Keysym {
     static let controlLeft: UInt32 = 0xffe3
     static let controlRight: UInt32 = 0xffe4
     static let capsLock: UInt32 = 0xffe5
-    static let metaLeft: UInt32 = 0xffe7
-    static let metaRight: UInt32 = 0xffe8
     static let altLeft: UInt32 = 0xffe9
     static let altRight: UInt32 = 0xffea
+    /// macOS's Command key is X11's Super modifier: macOS Screen Sharing maps
+    /// Super_L/Super_R to left/right Command (Meta_L is not Command).
+    static let superLeft: UInt32 = 0xffeb
+    static let superRight: UInt32 = 0xffec
 
     // Editing / navigation
     static let backSpace: UInt32 = 0xff08
@@ -125,11 +127,11 @@ enum Keysym {
         case 0xE0: return controlLeft
         case 0xE1: return shiftLeft
         case 0xE2: return altLeft
-        case 0xE3: return metaLeft
+        case 0xE3: return superLeft
         case 0xE4: return controlRight
         case 0xE5: return shiftRight
         case 0xE6: return altRight
-        case 0xE7: return metaRight
+        case 0xE7: return superRight
 
         default: return nil
         }

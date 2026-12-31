@@ -273,7 +273,10 @@ apply to typed characters, and the toolbar stays above the keyboard. Also:
 app switcher toolbar control `⌘⇥` — touch down sends Command down + Tab (opens
 macOS's app switcher), holding repeats Tab to cycle, lifting releases Command;
 quick tap switches to the previous app, and the chord ends on disconnect,
-backgrounding or error.
+backgrounding or error. Command maps to X11 `Super_L`/`Super_R` (X11 `Meta_L`
+is not Command on macOS Screen Sharing), fixing sticky ⌘, UIKeyCommand chords,
+software-keyboard ⌘ shortcuts and the app switcher. The app switcher is a
+UIKit button that holds Command for at least 75 ms before release.
 **Remaining:** external display, localization, export-compliance review,
 TestFlight.
 

@@ -51,7 +51,7 @@ struct HardwareKeyboardView: UIViewRepresentable {
                 flags.contains(.shift) ? Keysym.shiftLeft : nil,
                 flags.contains(.control) ? Keysym.controlLeft : nil,
                 flags.contains(.alternate) ? Keysym.altLeft : nil,
-                flags.contains(.command) ? Keysym.metaLeft : nil,
+                flags.contains(.command) ? Keysym.superLeft : nil,
             ].compactMap { $0 })
 
             for keysym in modifiersDown.subtracting(wanted) {

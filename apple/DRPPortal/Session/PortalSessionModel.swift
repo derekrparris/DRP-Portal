@@ -217,7 +217,7 @@ final class PortalSessionModel {
         guard !appSwitcherActive else { return }
         releaseStickyModifiers()
         appSwitcherActive = true
-        sendKey(down: true, keysym: Keysym.metaLeft)
+        sendKey(down: true, keysym: Keysym.superLeft)
         sendKey(down: true, keysym: Keysym.tab)
         sendKey(down: false, keysym: Keysym.tab)
     }
@@ -232,7 +232,7 @@ final class PortalSessionModel {
     /// Release Command to activate the app selected in the switcher.
     func endAppSwitcher() {
         guard appSwitcherActive else { return }
-        sendKey(down: false, keysym: Keysym.metaLeft)
+        sendKey(down: false, keysym: Keysym.superLeft)
         appSwitcherActive = false
     }
 

@@ -111,8 +111,8 @@ struct PortalSessionModelTests {
 
     @Test func appSwitcherLifecycle() {
         let model = PortalSessionModel()
-        model.toggleStickyModifier(Keysym.metaLeft)
-        #expect(model.stickyModifiers.contains(Keysym.metaLeft))
+        model.toggleStickyModifier(Keysym.superLeft)
+        #expect(model.stickyModifiers.contains(Keysym.superLeft))
 
         model.beginAppSwitcher()
         #expect(model.appSwitcherActive)
