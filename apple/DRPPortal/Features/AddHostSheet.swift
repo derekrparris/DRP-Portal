@@ -3,19 +3,23 @@ import DRPFFI
 import SwiftData
 import SwiftUI
 
-/// Add a Mac: name, address, port, username, password, auth mode, quality.
+/// Add or edit a Mac: name, address, port, username, password, auth mode,
+/// transport, quality.
 struct AddHostSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
 
-    @State private var name = ""
-    @State private var address = ""
-    @State private var port = "5900"
-    @State private var username = ""
-    @State private var password = ""
-    @State private var authMode: AuthModeChoice = .auto
-    @State private var quality: QualityChoice = .balanced
-    @State private var transport: TransportChoice = .direct
+    /// The host being edited, or nil when adding a new one.
+    private let host: Host?
+
+    @State private var name: String
+    @State private var address: String
+    @State private var port: String
+    @State private var username: String
+    @State private var password: String
+    @State private var authMode: AuthModeChoice
+    @State private var quality: QualityChoice
+    @State private var transport: TransportChoice
 
     /// Result of the last "Test connection" run.
     @State private var probeState: ProbeState = .idle
@@ -25,6 +29,18 @@ struct AddHostSheet: View {
         case running
         case ok(String)
         case failed(String)
+    }
+
+    init(host: Host? = nil) {
+        self.host = host
+        _name = State(initialValue: host?.name ?? "")
+        _address = State(initialValue: host?.address ?? "")
+        _port = State(initialValue: String(host?.port ?? 5900))
+        _username = State(initialValue: host?.username ?? "")
+        _password = State(initialValue: host.flatMap { Keychain.password(for: $0.id) } ?? "")
+        _authMode = State(initialValue: host?.authMode ?? .auto)
+        _quality = State(initialValue: host?.quality ?? .balanced)
+        _transport = State(initialValue: host?.transport ?? .direct)
     }
 
     private var canSave: Bool {
@@ -40,6 +56,13 @@ struct AddHostSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .onChange(of: address) { _, newValue in
+                            // A tailnet address is only reachable through the
+                            // embedded tsnet node, not the system resolver.
+                            if transport == .direct && TailnetAddress.looksLikeTailnet(newValue) {
+                                transport = .tailscale
+                            }
+                        }
                     TextField("Port", text: $port).keyboardType(.numberPad)
                 }
                 Section("Account") {
@@ -51,13 +74,17 @@ struct AddHostSheet: View {
                         ForEach(AuthModeChoice.allCases) { Text($0.label).tag($0) }
                     }
                 }
-                Section("Connection") {
+                Section {
                     Picker("Transport", selection: $transport) {
                         ForEach(TransportChoice.allCases) { Text($0.label).tag($0) }
                     }
                     Picker("Quality", selection: $quality) {
                         ForEach(QualityChoice.allCases) { Text($0.label).tag($0) }
                     }
+                } header: {
+                    Text("Connection")
+                } footer: {
+                    Text("Choose Tailscale for a tailnet name or 100.x address; Direct reaches the Mac on your local network.")
                 }
                 Section {
                     testConnectionRow
@@ -65,7 +92,7 @@ struct AddHostSheet: View {
                     probeFooter
                 }
             }
-            .navigationTitle("Add Mac")
+            .navigationTitle(host == nil ? "Add Mac" : "Edit Mac")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -168,17 +195,31 @@ struct AddHostSheet: View {
     }
 
     private func save() {
-        let host = Host(
-            name: name.isEmpty ? address : name,
-            address: address.trimmingCharacters(in: .whitespaces),
-            port: Int(port) ?? 5900,
-            username: username,
-            authMode: authMode,
-            quality: quality,
-            transport: transport
-        )
-        context.insert(host)
-        if !password.isEmpty { Keychain.save(password: password, for: host.id) }
+        let trimmedAddress = address.trimmingCharacters(in: .whitespaces)
+        let finalName = name.isEmpty ? trimmedAddress : name
+        let finalPort = Int(port) ?? 5900
+        if let host {
+            host.name = finalName
+            host.address = trimmedAddress
+            host.port = finalPort
+            host.username = username
+            host.authMode = authMode
+            host.quality = quality
+            host.transport = transport
+            if !password.isEmpty { Keychain.save(password: password, for: host.id) }
+        } else {
+            let host = Host(
+                name: finalName,
+                address: trimmedAddress,
+                port: finalPort,
+                username: username,
+                authMode: authMode,
+                quality: quality,
+                transport: transport
+            )
+            context.insert(host)
+            if !password.isEmpty { Keychain.save(password: password, for: host.id) }
+        }
         dismiss()
     }
 }

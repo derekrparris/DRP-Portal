@@ -26,7 +26,15 @@ struct HostsView: View {
                             } label: {
                                 HostRow(host: host)
                             }
-                            .swipeActions {
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                Button {
+                                    editingHost = host
+                                } label: {
+                                    Label("Edit", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
+                            .swipeActions(edge: .trailing) {
                                 Button("Delete", role: .destructive) {
                                     Keychain.delete(for: host.id)
                                     context.delete(host)
@@ -63,6 +71,9 @@ struct HostsView: View {
             .sheet(isPresented: $showingAdd) {
                 AddHostSheet()
             }
+            .sheet(item: $editingHost) { host in
+                AddHostSheet(host: host)
+            }
             .sheet(isPresented: $showingTailscale) {
                 TailscaleSheet(model: tailscale)
             }
@@ -96,6 +107,9 @@ private struct HostRow: View {
             Text(host.name).font(.headline)
             Text("\(host.address):\(host.port)")
                 .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            Text("\(host.transport.label) · \(host.quality.label) · \(host.authMode.label)")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
         }
     }
