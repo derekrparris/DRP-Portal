@@ -93,6 +93,7 @@ struct MockMediaServer {
     video_port: u16,
     audio_local: u16,
     video_local: u16,
+    pli_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -106,6 +107,8 @@ fn spawn_media_server() -> MockMediaServer {
     // because the mock runs on the same host and sends from the named ports).
     let audio_local = free_udp_port();
     let video_local = free_udp_port();
+    let pli_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pli_count_server = std::sync::Arc::clone(&pli_count);
 
     let handle = std::thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
@@ -254,6 +257,7 @@ fn spawn_media_server() -> MockMediaServer {
         //    disconnects (duplicates are dropped by the SRTP replay check).
         let video_udp = UdpSocket::bind(("127.0.0.1", video_port)).unwrap();
         let audio_udp = UdpSocket::bind(("127.0.0.1", audio_port)).unwrap();
+        video_udp.set_nonblocking(true).unwrap();
         let mut video_sender = SrtpSender::new(&video_server_key, video_ssrc);
         let mut audio_sender = SrtpSender::new(&audio_server_key, audio_ssrc);
 
@@ -314,6 +318,13 @@ fn spawn_media_server() -> MockMediaServer {
             let _ = audio_udp.send_to(&artp, ("127.0.0.1", audio_local));
             aseq = aseq.wrapping_add(1);
 
+            let mut rbuf = [0u8; 1500];
+            while let Ok((n, _)) = video_udp.recv_from(&mut rbuf) {
+                if n >= 2 && rbuf[1] == 206 {
+                    pli_count_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -326,6 +337,7 @@ fn spawn_media_server() -> MockMediaServer {
         video_port,
         audio_local,
         video_local,
+        pli_count,
         handle,
     }
 }
@@ -418,6 +430,21 @@ async fn media_negotiation_and_srtp_video_audio_delivery() {
     }
     assert!(got_video, "expected a VideoAccessUnit event");
     assert!(got_audio, "expected an AudioFrame event");
+
+    // A refresh request asks the Mac's encoder for a fresh picture (PLI).
+    // The Mac ignores requests within a second of its last picture, so keep
+    // asking until one goes out.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline
+        && srv.pli_count.load(std::sync::atomic::Ordering::SeqCst) == 0
+    {
+        media.request_keyframe();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        srv.pli_count.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "expected an RTCP PLI after request_keyframe"
+    );
 
     media.stop();
     let _ = session.disconnect().await;

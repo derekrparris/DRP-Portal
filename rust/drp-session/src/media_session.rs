@@ -180,6 +180,7 @@ pub struct MediaSessionConfig {
 pub struct MediaSession {
     events: Arc<Mutex<Vec<MediaEvent>>>,
     shutdown: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -188,6 +189,7 @@ impl MediaSession {
     pub async fn start(config: MediaSessionConfig) -> Result<Self, MediaError> {
         let events = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let refresh = Arc::new(AtomicBool::new(false));
         let strips = config.strips;
 
         let audio_socket = open_socket(
@@ -227,21 +229,38 @@ impl MediaSession {
         {
             let events = Arc::clone(&events);
             let shutdown = Arc::clone(&shutdown);
+            let refresh = Arc::clone(&refresh);
             let srtp = SrtpReceiver::new(&config.video_keys.1);
             let rtcp = SrtcpReceiver::new(&config.video_keys.1);
             let sender = Arc::new(tokio::sync::Mutex::new(SrtcpSender::new(
                 &config.video_keys.0,
             )));
             tasks.push(tokio::spawn(async move {
-                video_loop(video_socket, srtp, rtcp, sender, events, shutdown, strips).await;
+                video_loop(
+                    video_socket,
+                    srtp,
+                    rtcp,
+                    sender,
+                    events,
+                    shutdown,
+                    strips,
+                    refresh,
+                )
+                .await;
             }));
         }
 
         Ok(Self {
             events,
             shutdown,
+            refresh,
             tasks,
         })
+    }
+
+    /// Ask the Mac's encoder for a fresh picture (RTCP PLI).
+    pub fn request_keyframe(&self) {
+        self.refresh.store(true, Ordering::Relaxed);
     }
 
     /// Drain queued media events.
@@ -480,6 +499,7 @@ async fn video_loop(
     events: Arc<Mutex<Vec<MediaEvent>>>,
     shutdown: Arc<AtomicBool>,
     strips: bool,
+    refresh: Arc<AtomicBool>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     // Apple's four-strip stream carries a DONL after the payload header; a
@@ -511,7 +531,18 @@ async fn video_loop(
             let protected = sender.lock().await.protect(&rr);
             let _ = socket.send(&protected).await;
         }
-        let n = match tokio::time::timeout(Duration::from_millis(250), socket.recv(&mut buf)).await
+        // A caller asked for a fresh picture. The Mac discards refresh
+        // requests within a second of its last keyframe/refresh picture.
+        if refresh.swap(false, Ordering::Relaxed) {
+            let ssrc = media_ssrc.load(Ordering::Relaxed);
+            if ssrc != 0 && last_pli.elapsed() >= Duration::from_secs(1) {
+                last_pli = tokio::time::Instant::now();
+                let pli = rtcp_pli(viewer_ssrc, ssrc);
+                let protected = sender.lock().await.protect(&pli);
+                let _ = socket.send(&protected).await;
+            }
+        }
+        let n = match tokio::time::timeout(Duration::from_millis(100), socket.recv(&mut buf)).await
         {
             Err(_) => continue,
             Ok(Ok(n)) => n,

@@ -379,3 +379,55 @@ async fn apple_standard_mode_arms_auto_framebuffer_update() {
     assert!(got_frame);
     server.await.expect("server task");
 }
+
+#[tokio::test]
+async fn app_switcher_refresh_requests_centered_band() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"RFB 003.889\n").await.unwrap();
+        let mut banner = [0u8; 12];
+        sock.read_exact(&mut banner).await.unwrap();
+        sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
+        let mut selector = [0u8; 1];
+        sock.read_exact(&mut selector).await.unwrap();
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
+        let mut shared = [0u8; 1];
+        sock.read_exact(&mut shared).await.unwrap();
+        let mut w = Writer::new();
+        w.u16(4).u16(4);
+        PixelFormat::BGRA8888.encode(&mut w);
+        w.u32_string("Mock Mac");
+        sock.write_all(&w.into_vec()).await.unwrap();
+
+        assert_eq!(read_client_message(&mut sock).await.0, 0);
+        assert_eq!(read_client_message(&mut sock).await.0, 2);
+        assert_eq!(read_client_message(&mut sock).await.0, 0x09);
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3, "initial FramebufferUpdateRequest");
+        assert_eq!(body[0], 0, "initial request is non-incremental");
+
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3, "app switcher FramebufferUpdateRequest");
+        assert_eq!(body[0], 0, "refresh is non-incremental");
+        assert_eq!(
+            &body[1..9],
+            &[0, 0, 0, 1, 0, 4, 0, 1],
+            "centered 40% band of a 4x4 framebuffer"
+        );
+    });
+
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        transport: TransportKind::Tcp,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    session
+        .request_app_switcher_refresh()
+        .await
+        .expect("request app switcher refresh");
+    server.await.expect("server task");
+}

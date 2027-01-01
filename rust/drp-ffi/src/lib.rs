@@ -249,6 +249,7 @@ enum Command {
     },
     CutText(String),
     Refresh,
+    RefreshAppSwitcher,
     /// Drop the adaptive media stream and resume the High Performance TCP
     /// framebuffer.
     FallbackToFramebuffer,
@@ -348,6 +349,12 @@ impl PortalSession {
 
     pub fn request_refresh(&self) {
         let _ = self.commands.send(Command::Refresh);
+    }
+
+    /// Force a fresh read of the region where macOS draws the application
+    /// switcher, and a fresh media picture when the media stream is active.
+    pub fn request_app_switcher_refresh(&self) {
+        let _ = self.commands.send(Command::RefreshAppSwitcher);
     }
 
     /// Drop the adaptive media stream and resume the High Performance TCP
@@ -509,6 +516,15 @@ async fn run_session(
                 }
                 Command::Refresh => {
                     let _ = session.request_refresh().await;
+                    if let Some(m) = &media {
+                        m.request_keyframe();
+                    }
+                }
+                Command::RefreshAppSwitcher => {
+                    let _ = session.request_app_switcher_refresh().await;
+                    if let Some(m) = &media {
+                        m.request_keyframe();
+                    }
                 }
                 Command::FallbackToFramebuffer => {
                     log::warn!("falling back to the High Performance framebuffer");

@@ -76,6 +76,7 @@ final class PortalSessionModel {
     private var session: PortalSession?
     private var listener: Listener?
     private var mediaFallbackTask: Task<Void, Never>?
+    private var appSwitcherRefreshTask: Task<Void, Never>?
     private var firstTilesLogged = false
 
     func connect(host: Host, password: String) {
@@ -143,6 +144,7 @@ final class PortalSessionModel {
     func disconnect() {
         releaseStickyModifiers()
         endAppSwitcher()
+        cancelAppSwitcherRefresh()
         mediaFallbackTask?.cancel()
         mediaFallbackTask = nil
         session?.disconnect()
@@ -166,6 +168,7 @@ final class PortalSessionModel {
         guard phase == .streaming || phase == .connecting else { return }
         releaseStickyModifiers()
         endAppSwitcher()
+        cancelAppSwitcherRefresh()
         mediaFallbackTask?.cancel()
         mediaFallbackTask = nil
         session?.disconnect()
@@ -255,6 +258,7 @@ final class PortalSessionModel {
         sendKey(down: true, keysym: Keysym.superLeft)
         sendKey(down: true, keysym: Keysym.tab)
         sendKey(down: false, keysym: Keysym.tab)
+        startAppSwitcherRefreshes()
     }
 
     /// Advance the open app switcher to the next app (Command+Tab).
@@ -269,6 +273,31 @@ final class PortalSessionModel {
         guard appSwitcherActive else { return }
         sendKey(down: false, keysym: Keysym.superLeft)
         appSwitcherActive = false
+        cancelAppSwitcherRefresh()
+        guard phase == .streaming else { return }
+        appSwitcherRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard let self, !Task.isCancelled else { return }
+            self.session?.requestAppSwitcherRefresh()
+        }
+    }
+
+    /// macOS does not report the app-switcher overlay as changed, so the Mac
+    /// only shows it after a forced non-incremental read of that region.
+    private func startAppSwitcherRefreshes() {
+        appSwitcherRefreshTask?.cancel()
+        appSwitcherRefreshTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(160))
+                guard let self, !Task.isCancelled, self.appSwitcherActive else { break }
+                self.session?.requestAppSwitcherRefresh()
+            }
+        }
+    }
+
+    private func cancelAppSwitcherRefresh() {
+        appSwitcherRefreshTask?.cancel()
+        appSwitcherRefreshTask = nil
     }
 
     /// One-shot Command+Tab for accessibility activation.
@@ -376,6 +405,7 @@ final class PortalSessionModel {
                 mediaFallbackTask?.cancel()
                 mediaFallbackTask = nil
                 endAppSwitcher()
+                cancelAppSwitcherRefresh()
                 if case .failed = phase {
                     break
                 }
@@ -435,6 +465,7 @@ final class PortalSessionModel {
             mediaFallbackTask?.cancel()
             mediaFallbackTask = nil
             endAppSwitcher()
+            cancelAppSwitcherRefresh()
             phase = .failed(message)
             Self.log.error("session error: \(message, privacy: .public)")
         }

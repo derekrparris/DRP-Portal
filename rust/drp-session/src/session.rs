@@ -1496,6 +1496,48 @@ impl Session {
             .await
     }
 
+    /// Ask the server for a fresh, non-incremental image of one rectangle.
+    pub async fn request_region_refresh(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+    ) -> Result<(), SessionError> {
+        let fb_w = self.framebuffer.width() as u16;
+        let fb_h = self.framebuffer.height() as u16;
+        if fb_w == 0 || fb_h == 0 || width == 0 || height == 0 {
+            return Ok(());
+        }
+        let x = x.min(fb_w);
+        let y = y.min(fb_h);
+        let width = width.min(fb_w - x);
+        let height = height.min(fb_h - y);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.write_all(&messages::framebuffer_update_request(
+            false, x, y, width, height,
+        ))
+        .await
+    }
+
+    /// Force a fresh read of the centered band where macOS draws the
+    /// application switcher overlay. The Mac's incremental screen-change
+    /// reporting does not include that overlay when it appears, so a
+    /// non-incremental request is needed to show it.
+    pub async fn request_app_switcher_refresh(&mut self) -> Result<(), SessionError> {
+        let w = self.framebuffer.width();
+        let h = self.framebuffer.height();
+        if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
+            return Ok(());
+        }
+        let band_h = ((h * 40) / 100).max(1);
+        let y = (h - band_h) / 2;
+        self.request_region_refresh(0, y as u16, w as u16, band_h as u16)
+            .await
+    }
+
     /// Request an in-band resize of the (virtual) display in High Performance
     /// mode: a full dynamic `0x1d` SetDisplayConfiguration descriptor. The
     /// server answers with `0x451` AppleDisplayLayout carrying the geometry it
