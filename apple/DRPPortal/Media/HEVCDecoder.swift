@@ -30,12 +30,32 @@ final class HEVCDecoder: @unchecked Sendable {
     private var pps: [UInt8]?
     private let queue = DispatchQueue(label: "com.drp.portal.hevc-decoder")
     private var frameCount = 0
+    private var invalidated = false
     private(set) var lastError: String?
 
     /// Feed one access unit (length-prefixed NAL units).
     func decode(data: Data, timestamp: UInt32, isKeyframe: Bool) {
         queue.async { [weak self] in
             self?.decodeOnQueue(data: data, timestamp: timestamp, isKeyframe: isKeyframe)
+        }
+    }
+
+    /// Reset for a new session: clears any previous parameter sets/state and
+    /// re-enables decoding after `invalidate()`.
+    func begin() {
+        queue.sync {
+            if let session {
+                VTDecompressionSessionInvalidate(session)
+            }
+            session = nil
+            formatDescription = nil
+            vps = nil
+            sps = nil
+            pps = nil
+            onFrame = nil
+            frameCount = 0
+            lastError = nil
+            invalidated = false
         }
     }
 
@@ -46,6 +66,11 @@ final class HEVCDecoder: @unchecked Sendable {
             }
             session = nil
             formatDescription = nil
+            vps = nil
+            sps = nil
+            pps = nil
+            onFrame = nil
+            invalidated = true
         }
     }
 
@@ -55,21 +80,37 @@ final class HEVCDecoder: @unchecked Sendable {
     }
 
     private func decodeOnQueue(data: Data, timestamp: UInt32, isKeyframe: Bool) {
+        guard !invalidated else { return }
         let nals = Self.splitLengthPrefixed(data)
         guard !nals.isEmpty else { return }
 
-        // Harvest parameter sets from any access unit that carries them.
-        var haveParameterSets = false
+        // Harvest parameter sets from any access unit that carries them, but
+        // rebuild the decoder only when they actually changed: in-band
+        // parameter sets arrive with every keyframe.
+        var parameterSetsChanged = false
         for nal in nals {
             guard let first = nal.first else { continue }
             switch (first >> 1) & 0x3f {
-            case 32: vps = nal; haveParameterSets = true
-            case 33: sps = nal; haveParameterSets = true
-            case 34: pps = nal; haveParameterSets = true
-            default: break
+            case 32:
+                if vps != nal {
+                    vps = nal
+                    parameterSetsChanged = true
+                }
+            case 33:
+                if sps != nal {
+                    sps = nal
+                    parameterSetsChanged = true
+                }
+            case 34:
+                if pps != nal {
+                    pps = nal
+                    parameterSetsChanged = true
+                }
+            default:
+                break
             }
         }
-        if haveParameterSets || formatDescription == nil {
+        if parameterSetsChanged || formatDescription == nil {
             rebuildSessionIfPossible()
         }
         guard let session, let formatDescription else {
@@ -143,13 +184,18 @@ final class HEVCDecoder: @unchecked Sendable {
             infoFlagsOut: nil
         ) { [weak self] status, flags, imageBuffer, pts, _ in
             guard let self else { return }
-            if status != noErr {
-                self.fail("VTDecompressionSessionDecodeFrame: \(status) flags \(flags.rawValue)")
-                return
-            }
-            if let imageBuffer {
-                self.frameCount += 1
-                self.onFrame?(imageBuffer, pts)
+            // VideoToolbox calls this on its own thread; serialize all mutable
+            // decoder state and delivery on the decoder queue.
+            self.queue.async { [weak self] in
+                guard let self, !self.invalidated else { return }
+                if status != noErr {
+                    self.fail("VTDecompressionSessionDecodeFrame: \(status) flags \(flags.rawValue)")
+                    return
+                }
+                if let imageBuffer {
+                    self.frameCount += 1
+                    self.onFrame?(imageBuffer, pts)
+                }
             }
         }
         if decodeStatus != noErr {
@@ -181,10 +227,8 @@ final class HEVCDecoder: @unchecked Sendable {
         }
         guard status == noErr, let description else {
             fail("CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: \(status)")
+            formatDescription = nil
             return
-        }
-        if let session {
-            VTDecompressionSessionInvalidate(session)
         }
         // Ask VideoToolbox for BGRA output: the Metal renderer uploads it
         // straight into its bgra8Unorm texture. (The stream itself is HEVC
@@ -204,7 +248,11 @@ final class HEVCDecoder: @unchecked Sendable {
         )
         guard sessionStatus == noErr, let newSession else {
             fail("VTDecompressionSessionCreate failed: \(sessionStatus)")
+            formatDescription = nil
             return
+        }
+        if let session {
+            VTDecompressionSessionInvalidate(session)
         }
         self.formatDescription = description
         self.session = newSession

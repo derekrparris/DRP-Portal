@@ -194,28 +194,37 @@ pub fn rtp_header(data: &[u8]) -> Result<RtpHeader, SrtpError> {
     })
 }
 
+/// One SSRC's SRTP replay window: the highest accepted packet index
+/// (`ROC << 16 | sequence`) and a 64-bit mask of accepted indices below it
+/// (bit 0 is the highest; bit N is highest - N).
+struct ReplayWindow {
+    ssrc: u32,
+    highest: u64,
+    mask: u64,
+}
+
 /// The receiving side of one leg's SRTP: session keys plus per-SSRC ROC state.
 pub struct SrtpReceiver {
     keys: SessionKeys,
-    /// For each SSRC: the highest sequence number authenticated so far and its
-    /// rollover counter. The most recently heard-from SSRCs are kept (up to 4
-    /// for the four strips).
-    last: Vec<(u32, u16, u32)>,
+    /// The most recently heard-from SSRCs are kept (up to 4 for the four strips).
+    windows: Vec<ReplayWindow>,
 }
 
 impl SrtpReceiver {
     pub fn new(master: &MasterKey) -> Self {
         Self {
             keys: SessionKeys::derive(master, 0),
-            last: Vec::with_capacity(4),
+            windows: Vec::with_capacity(4),
         }
     }
 
     /// RFC 3711 Appendix A: guess the ROC for `seq` from the last seen value.
     fn guess_roc(&self, ssrc: u32, seq: u16) -> u32 {
-        let Some(&(_, last_seq, roc)) = self.last.iter().find(|(last, ..)| *last == ssrc) else {
+        let Some(w) = self.windows.iter().find(|w| w.ssrc == ssrc) else {
             return 0;
         };
+        let last_seq = w.highest as u16;
+        let roc = (w.highest >> 16) as u32;
         if last_seq < 0x8000 {
             if seq.wrapping_sub(last_seq) > 0x8000 && seq > last_seq {
                 roc.wrapping_sub(1)
@@ -240,19 +249,45 @@ impl SrtpReceiver {
             return Err(SrtpError::Forged);
         }
         let index = (u64::from(roc) << 16) | u64::from(header.sequence);
-        let known = self.last.iter().position(|(ssrc, ..)| *ssrc == header.ssrc);
-        if let Some(at) = known {
-            let (_, seq, last_roc) = self.last[at];
-            if index <= (u64::from(last_roc) << 16 | u64::from(seq)) {
-                return Err(SrtpError::Stale);
+        let known = self.windows.iter().position(|w| w.ssrc == header.ssrc);
+        match known {
+            Some(at) => {
+                let w = &mut self.windows[at];
+                if index > w.highest {
+                    let shift = index - w.highest;
+                    w.mask = if shift >= 64 {
+                        1
+                    } else {
+                        (w.mask << shift) | 1
+                    };
+                    w.highest = index;
+                } else {
+                    let age = w.highest - index;
+                    if age >= 64 {
+                        return Err(SrtpError::Stale);
+                    }
+                    let bit = 1u64 << age;
+                    if w.mask & bit != 0 {
+                        return Err(SrtpError::Stale);
+                    }
+                    w.mask |= bit;
+                }
+                let w = self.windows.remove(at);
+                self.windows.push(w);
             }
-            self.last.remove(at);
-        } else if self.last.len() == 4 {
-            self.last.remove(0);
+            None => {
+                if self.windows.len() == 4 {
+                    self.windows.remove(0);
+                }
+                self.windows.push(ReplayWindow {
+                    ssrc: header.ssrc,
+                    highest: index,
+                    mask: 1,
+                });
+            }
         }
         let iv = self.keys.iv(header.ssrc, index);
         aes_ctr_xor(&self.keys.cipher, iv, &mut data[header.payload.0..end]);
-        self.last.push((header.ssrc, header.sequence, roc));
         Ok(header)
     }
 }
@@ -529,6 +564,52 @@ mod tests {
         pkt.extend_from_slice(&tag);
         pkt[12] ^= 0x01;
         assert_eq!(receiver.unprotect(&mut pkt), Err(SrtpError::Forged));
+    }
+
+    fn srtp_packet(master: &MasterKey, ssrc: u32, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let keys = SessionKeys::derive(master, 0);
+        let mut pkt = vec![0x80, 100];
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        pkt.extend_from_slice(&1000u32.to_be_bytes());
+        pkt.extend_from_slice(&ssrc.to_be_bytes());
+        let payload_start = pkt.len();
+        pkt.extend_from_slice(payload);
+        let roc = 0u32;
+        let index = u64::from(seq);
+        let iv = keys.iv(ssrc, index);
+        aes_ctr_xor(&keys.cipher, iv, &mut pkt[payload_start..]);
+        let tag = keys.tag(&[&pkt, &roc.to_be_bytes()]);
+        pkt.extend_from_slice(&tag);
+        pkt
+    }
+
+    #[test]
+    fn srtp_accepts_reordered_packets_within_the_replay_window() {
+        let master: MasterKey = [0x42u8; MASTER_KEY_LEN];
+        let mut receiver = SrtpReceiver::new(&master);
+        let mut p10 = srtp_packet(&master, 7, 10, b"a");
+        let mut p12 = srtp_packet(&master, 7, 12, b"c");
+        let mut p11 = srtp_packet(&master, 7, 11, b"b");
+        let mut dup11 = p11.clone();
+        let mut old9 = srtp_packet(&master, 7, 9, b"z");
+
+        assert_eq!(receiver.unprotect(&mut p10).unwrap().sequence, 10);
+        assert_eq!(receiver.unprotect(&mut p12).unwrap().sequence, 12);
+        let h = receiver.unprotect(&mut p11).expect("out of order accepted");
+        assert_eq!(h.sequence, 11);
+        assert_eq!(&p11[h.payload.0..h.payload.1], b"b");
+        assert_eq!(receiver.unprotect(&mut dup11), Err(SrtpError::Stale));
+
+        // An old packet still inside the 64-packet window is accepted once.
+        let h = receiver.unprotect(&mut old9).expect("within window");
+        assert_eq!(h.sequence, 9);
+        assert_eq!(&old9[h.payload.0..h.payload.1], b"z");
+
+        // Jumping far ahead narrows the window: much older packets are stale.
+        let mut p200 = srtp_packet(&master, 7, 200, b"x");
+        receiver.unprotect(&mut p200).expect("jump ahead");
+        let mut p100 = srtp_packet(&master, 7, 100, b"y");
+        assert_eq!(receiver.unprotect(&mut p100), Err(SrtpError::Stale));
     }
 
     #[test]

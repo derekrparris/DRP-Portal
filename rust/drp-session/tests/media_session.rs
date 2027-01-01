@@ -99,6 +99,12 @@ struct MockMediaServer {
 
 /// Mock Apple 003.889 HP server that negotiates media and sends SRTP video + audio.
 fn spawn_media_server() -> MockMediaServer {
+    spawn_media_server_with(100, Duration::ZERO)
+}
+
+/// `silence_after` keeps the UDP sockets and control connection open without
+/// sending video/audio, to exercise stall detection.
+fn spawn_media_server_with(video_frames: usize, silence_after: Duration) -> MockMediaServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let rfb_port = listener.local_addr().unwrap().port();
     let audio_port = free_udp_port();
@@ -109,6 +115,8 @@ fn spawn_media_server() -> MockMediaServer {
     let video_local = free_udp_port();
     let pli_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pli_count_server = std::sync::Arc::clone(&pli_count);
+    let client_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client_closed_server = std::sync::Arc::clone(&client_closed);
 
     let handle = std::thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
@@ -267,6 +275,7 @@ fn spawn_media_server() -> MockMediaServer {
         let stop2 = std::sync::Arc::clone(&stop);
         // Watch the control connection for the client closing.
         let mut sock_watch = sock.try_clone().unwrap();
+        let client_closed_watch = std::sync::Arc::clone(&client_closed);
         let watcher = std::thread::spawn(move || {
             let _ = sock_watch.set_read_timeout(Some(Duration::from_millis(200)));
             let mut buf = [0u8; 256];
@@ -275,15 +284,20 @@ fn spawn_media_server() -> MockMediaServer {
                     break;
                 }
                 match sock_watch.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        client_closed_watch.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
                     Ok(_) => {}
                     Err(_) => {}
                 }
             }
         });
 
-        for _ in 0..100 {
-            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+        for _ in 0..video_frames {
+            if stop.load(std::sync::atomic::Ordering::SeqCst)
+                || client_closed_server.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 break;
             }
             // Video: single NAL (IDR_W_RADL = 19). One-tile stream: stock RFC
@@ -327,6 +341,21 @@ fn spawn_media_server() -> MockMediaServer {
 
             std::thread::sleep(Duration::from_millis(50));
         }
+
+        let silence_deadline = std::time::Instant::now() + silence_after;
+        while std::time::Instant::now() < silence_deadline
+            && !client_closed_server.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut rbuf = [0u8; 1500];
+            while let Ok((n, _)) = video_udp.recv_from(&mut rbuf) {
+                if n >= 2 && rbuf[1] == 206 {
+                    pli_count_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(video_udp);
+        drop(audio_udp);
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = watcher.join();
     });
@@ -342,9 +371,7 @@ fn spawn_media_server() -> MockMediaServer {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn media_negotiation_and_srtp_video_audio_delivery() {
-    let srv = spawn_media_server();
+async fn connect_media(srv: &MockMediaServer) -> (Session, MediaSession) {
     let options = ConnectOptions {
         host: "127.0.0.1".into(),
         port: srv.rfb_port,
@@ -401,6 +428,13 @@ async fn media_negotiation_and_srtp_video_audio_delivery() {
     })
     .await
     .expect("start media receivers");
+    (session, media)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_negotiation_and_srtp_video_audio_delivery() {
+    let srv = spawn_media_server();
+    let (session, media) = connect_media(&srv).await;
 
     // Wait for the video and audio events.
     let mut got_video = false;
@@ -445,6 +479,37 @@ async fn media_negotiation_and_srtp_video_audio_delivery() {
         srv.pli_count.load(std::sync::atomic::Ordering::SeqCst) > 0,
         "expected an RTCP PLI after request_keyframe"
     );
+
+    media.stop();
+    let _ = session.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = srv.handle.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_stall_is_reported_when_packets_stop() {
+    let srv = spawn_media_server_with(10, Duration::from_secs(15));
+    let (session, media) = connect_media(&srv).await;
+
+    let mut saw_video = false;
+    let mut stalled = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline && stalled.is_none() {
+        for ev in media.drain_events() {
+            match ev {
+                MediaEvent::VideoAccessUnit { .. } => saw_video = true,
+                MediaEvent::AudioFrame { .. } => {}
+                MediaEvent::Stalled(message) => stalled = Some(message),
+                MediaEvent::Error(e) => panic!("unexpected media error: {e}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_video,
+        "expected initial media frames before the silence"
+    );
+    assert!(stalled.is_some(), "expected Stalled after 10s of silence");
 
     media.stop();
     let _ = session.disconnect().await;

@@ -256,6 +256,7 @@ async fn standard_server_polls_the_next_update_incrementally() {
         sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
         let mut selector = [0u8; 1];
         sock.read_exact(&mut selector).await.unwrap();
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // 3.8 SecurityResult
         let mut shared = [0u8; 1];
         sock.read_exact(&mut shared).await.unwrap();
         let mut w = Writer::new();
@@ -322,7 +323,6 @@ async fn apple_standard_mode_arms_auto_framebuffer_update() {
         sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
         let mut selector = [0u8; 1];
         sock.read_exact(&mut selector).await.unwrap();
-        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
         let mut shared = [0u8; 1];
         sock.read_exact(&mut shared).await.unwrap();
         assert_eq!(shared[0], 0x81, "Apple 003.889 ClientInit");
@@ -392,7 +392,6 @@ async fn app_switcher_refresh_requests_centered_band() {
         sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
         let mut selector = [0u8; 1];
         sock.read_exact(&mut selector).await.unwrap();
-        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
         let mut shared = [0u8; 1];
         sock.read_exact(&mut shared).await.unwrap();
         let mut w = Writer::new();
@@ -429,5 +428,99 @@ async fn app_switcher_refresh_requests_centered_band() {
         .request_app_switcher_refresh()
         .await
         .expect("request app switcher refresh");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
+async fn standard_server_hextile_does_not_desync_the_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut banner = [0u8; 12];
+        sock.read_exact(&mut banner).await.unwrap();
+        sock.write_all(&[1u8, 1]).await.unwrap(); // security type None
+        let mut selector = [0u8; 1];
+        sock.read_exact(&mut selector).await.unwrap();
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult
+        let mut shared = [0u8; 1];
+        sock.read_exact(&mut shared).await.unwrap();
+        let mut w = Writer::new();
+        w.u16(16).u16(16);
+        PixelFormat::BGRA8888.encode(&mut w);
+        w.u32_string("Mock Mac");
+        sock.write_all(&w.into_vec()).await.unwrap();
+
+        assert_eq!(read_client_message(&mut sock).await.0, 0);
+        assert_eq!(read_client_message(&mut sock).await.0, 2);
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3);
+        assert_eq!(body[0], 0, "initial request is non-incremental");
+
+        // One 16x16 HEXTILE tile: bg (1,2,3), fg (4,5,6), one uncoloured
+        // subrect at (1,1) sized 2x1.
+        let mut hextile = Writer::new();
+        hextile.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+        hextile.u16(0).u16(0).u16(16).u16(16).i32(encoding::HEXTILE);
+        hextile.u8(0x0e); // bg + fg + any subrects
+        hextile.bytes(&[1, 2, 3, 255]);
+        hextile.bytes(&[4, 5, 6, 255]);
+        hextile.u8(1);
+        hextile.u8(0x11); // x=1, y=1
+        hextile.u8(0x10); // w=2, h=1
+        sock.write_all(&hextile.into_vec()).await.unwrap();
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3);
+        assert_eq!(body[0], 1, "incremental poll after the hextile update");
+
+        // A following update must still be parsed from the same stream.
+        let mut next = Writer::new();
+        next.u8(s2c::FRAMEBUFFER_UPDATE).u8(0).u16(1);
+        next.u16(0).u16(0).u16(1).u16(1).i32(encoding::RAW);
+        next.bytes(&[9, 8, 7, 255]);
+        sock.write_all(&next.into_vec()).await.unwrap();
+        let (kind, body) = read_client_message(&mut sock).await;
+        assert_eq!(kind, 3);
+        assert_eq!(body[0], 1);
+    });
+
+    let options = ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        transport: TransportKind::Tcp,
+        ..ConnectOptions::default()
+    };
+    let mut session = Session::connect(&options).await.expect("connect");
+    let mut frames = 0;
+    for _ in 0..10 {
+        match session.poll_once().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => panic!("session error: {e}"),
+        }
+        frames += session
+            .take_events()
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Frame))
+            .count();
+        if frames >= 2 {
+            break;
+        }
+    }
+    assert_eq!(frames, 2, "expected both updates");
+    let fb = &session.framebuffer;
+    assert_eq!((fb.width(), fb.height()), (16, 16));
+    assert_eq!(&fb.pixels()[..4], &[9, 8, 7, 255], "raw update applied");
+    assert_eq!(
+        &fb.pixels()[17 * 4..17 * 4 + 4],
+        &[4, 5, 6, 255],
+        "hextile subrect uses foreground"
+    );
+    assert_eq!(
+        &fb.pixels()[16 * 4..16 * 4 + 4],
+        &[1, 2, 3, 255],
+        "hextile background fills the rest"
+    );
     server.await.expect("server task");
 }

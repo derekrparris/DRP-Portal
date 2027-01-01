@@ -77,10 +77,18 @@ final class PortalSessionModel {
     private var listener: Listener?
     private var mediaFallbackTask: Task<Void, Never>?
     private var appSwitcherRefreshTask: Task<Void, Never>?
+    private var connectionID: UInt64 = 0
     private var firstTilesLogged = false
 
     func connect(host: Host, password: String) {
         disconnect()
+        guard let port = UInt16(exactly: host.port), port > 0 else {
+            lastError = "Port must be between 1 and 65535."
+            phase = .failed(lastError ?? "")
+            return
+        }
+        connectionID &+= 1
+        let generation = connectionID
         phase = .connecting
         lastError = nil
         supportsGestures = false
@@ -111,7 +119,7 @@ final class PortalSessionModel {
 
         let options = ConnectOptionsFfi(
             host: host.address,
-            port: UInt16(host.port),
+            port: port,
             username: host.username,
             password: password,
             authMode: Self.authMode(host.authMode),
@@ -122,6 +130,8 @@ final class PortalSessionModel {
         // Decoded HEVC frames go straight to the renderer. The decoder calls
         // this on its own queue, so hop to the main actor before touching the
         // model and renderer.
+        videoDecoder.begin()
+        audioDecoder.begin()
         videoDecoder.onFrame = { [weak self] pixelBuffer, _ in
             Task { @MainActor [weak self] in
                 self?.didDecodeVideoFrame(pixelBuffer)
@@ -132,7 +142,7 @@ final class PortalSessionModel {
             self?.audioPlayer.play(samples: samples, frames: frames)
         }
         let listener = Listener { [weak self] event in
-            Task { @MainActor in self?.handle(event) }
+            Task { @MainActor in self?.handle(event, from: generation) }
         }
         self.listener = listener
         self.session = PortalSession.connect(options: options, listener: listener)
@@ -142,6 +152,7 @@ final class PortalSessionModel {
     }
 
     func disconnect() {
+        connectionID &+= 1
         releaseStickyModifiers()
         endAppSwitcher()
         cancelAppSwitcherRefresh()
@@ -150,11 +161,7 @@ final class PortalSessionModel {
         session?.disconnect()
         session = nil
         listener = nil
-        videoDecoder.invalidate()
-        audioDecoder.invalidate()
-        audioPlayer.stop()
-        pendingTiles.removeAll()
-        pendingVideoFrame = nil
+        releaseMedia()
         viewport = Viewport()
         softwareKeyboardVisible = false
         needsReconnect = false
@@ -166,6 +173,7 @@ final class PortalSessionModel {
     /// than waiting for a half-open connection to time out.
     func suspendForBackground() {
         guard phase == .streaming || phase == .connecting else { return }
+        connectionID &+= 1
         releaseStickyModifiers()
         endAppSwitcher()
         cancelAppSwitcherRefresh()
@@ -174,15 +182,24 @@ final class PortalSessionModel {
         session?.disconnect()
         session = nil
         listener = nil
-        videoDecoder.invalidate()
-        audioDecoder.invalidate()
-        audioPlayer.stop()
-        pendingTiles.removeAll()
-        pendingVideoFrame = nil
+        releaseMedia()
         viewport = Viewport()
         softwareKeyboardVisible = false
         needsReconnect = true
         phase = .idle
+    }
+
+    /// Drop renderer callbacks, decoders and audio, breaking any references
+    /// into the view hierarchy so a finished session can deallocate.
+    private func releaseMedia() {
+        onTiles = nil
+        onCursor = nil
+        onVideoFrame = nil
+        pendingTiles.removeAll()
+        pendingVideoFrame = nil
+        videoDecoder.invalidate()
+        audioDecoder.invalidate()
+        audioPlayer.stop()
     }
 
     func sendKey(down: Bool, keysym: UInt32) {
@@ -392,6 +409,15 @@ final class PortalSessionModel {
     }
 
     func handle(_ event: SessionEventFfi) {
+        apply(event)
+    }
+
+    private func handle(_ event: SessionEventFfi, from generation: UInt64) {
+        guard generation == connectionID else { return }
+        apply(event)
+    }
+
+    private func apply(_ event: SessionEventFfi) {
         switch event {
         case .state(let state):
             switch state {
@@ -406,6 +432,8 @@ final class PortalSessionModel {
                 mediaFallbackTask = nil
                 endAppSwitcher()
                 cancelAppSwitcherRefresh()
+                releaseMedia()
+                connectionID &+= 1
                 if case .failed = phase {
                     break
                 }
@@ -435,6 +463,9 @@ final class PortalSessionModel {
                 )
             }
             pendingTiles.append(contentsOf: tiles)
+            if pendingTiles.count > 4096 {
+                pendingTiles.removeFirst(pendingTiles.count - 4096)
+            }
             onTiles?()
         case .resize(let width, let height):
             desktopWidth = Int(width)
@@ -466,6 +497,8 @@ final class PortalSessionModel {
             mediaFallbackTask = nil
             endAppSwitcher()
             cancelAppSwitcherRefresh()
+            releaseMedia()
+            connectionID &+= 1
             phase = .failed(message)
             Self.log.error("session error: \(message, privacy: .public)")
         }

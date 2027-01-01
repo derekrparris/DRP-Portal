@@ -54,7 +54,7 @@ struct SessionScreen: View {
             guard !didStart else { return }
             didStart = true
             password = Keychain.password(for: host.id) ?? ""
-            if password.isEmpty && host.authMode != .auto {
+            if password.isEmpty {
                 needsPassword = true
             } else {
                 connect()
@@ -70,7 +70,7 @@ struct SessionScreen: View {
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            model.endAppSwitcher()
+            model.disconnect()
         }
         // iOS suspends the process in the background, so the TCP session is
         // dead on return. Tear it down explicitly and reconnect on foreground
@@ -153,6 +153,10 @@ struct SessionScreen: View {
     }
 
     private func connect() {
+        if password.isEmpty {
+            needsPassword = true
+            return
+        }
         model.connect(host: host, password: password)
     }
 }
@@ -179,5 +183,6 @@ private struct PasswordPrompt: View {
             }
         }
         .presentationDetents([.medium])
+        .interactiveDismissDisabled()
     }
 }

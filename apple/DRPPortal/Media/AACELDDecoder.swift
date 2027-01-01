@@ -29,11 +29,26 @@ final class AACELDDecoder: @unchecked Sendable {
     private(set) var lastError: String?
     private var packetCount = 0
     private var currentInput = Data()
+    private var invalidated = false
 
     /// Feed one AAC-ELD access unit.
     func decode(data: Data) {
         queue.async { [weak self] in
             self?.decodeOnQueue(data: data)
+        }
+    }
+
+    func begin() {
+        queue.sync {
+            if let converter {
+                AudioConverterDispose(converter)
+            }
+            converter = nil
+            currentInput = Data()
+            packetCount = 0
+            lastError = nil
+            onSamples = nil
+            invalidated = false
         }
     }
 
@@ -43,6 +58,9 @@ final class AACELDDecoder: @unchecked Sendable {
                 AudioConverterDispose(converter)
             }
             converter = nil
+            currentInput = Data()
+            onSamples = nil
+            invalidated = true
         }
     }
 
@@ -88,6 +106,7 @@ final class AACELDDecoder: @unchecked Sendable {
     }
 
     private func decodeOnQueue(data: Data) {
+        guard !invalidated else { return }
         if converter == nil {
             converter = makeConverter()
         }

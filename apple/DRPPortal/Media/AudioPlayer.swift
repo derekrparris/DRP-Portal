@@ -11,6 +11,7 @@ final class AudioPlayer {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var format: AVAudioFormat?
+    private var attached = false
     private var started = false
     private let lock = NSLock()
 
@@ -19,16 +20,23 @@ final class AudioPlayer {
         lock.lock()
         defer { lock.unlock() }
         guard frames > 0, samples.count >= frames * 2 else { return }
-        if !started {
-            let format = AVAudioFormat(
+        if format == nil {
+            format = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
                 sampleRate: 48_000,
                 channels: 2,
                 interleaved: false
-            )!
-            self.format = format
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
+            )
+        }
+        guard let format else { return }
+        if !started {
+            // Attach/connect only once: stop() leaves the graph in place and
+            // attaching an already-attached node raises an ObjC exception.
+            if !attached {
+                engine.attach(player)
+                engine.connect(player, to: engine.mainMixerNode, format: format)
+                attached = true
+            }
             do {
                 try engine.start()
             } catch {
@@ -37,9 +45,8 @@ final class AudioPlayer {
             player.play()
             started = true
         }
-        guard let format,
-              let buffer = AVAudioPCMBuffer(
-                  pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
         else { return }
         buffer.frameLength = AVAudioFrameCount(frames)
         let channels = buffer.floatChannelData!

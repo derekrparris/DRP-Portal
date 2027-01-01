@@ -41,6 +41,7 @@ final class TailscaleModel {
     private let manager: TailscaleManager
     private var pollTask: Task<Void, Never>?
     private var waitTask: Task<Void, Never>?
+    private var foregroundTask: Task<Void, Never>?
 
     init(manager: TailscaleManager = TailscaleManager()) {
         self.manager = manager
@@ -105,14 +106,16 @@ final class TailscaleModel {
     /// Poll `status` until the node is Running, or `timeout` elapses.
     func waitForRunning(timeout: TimeInterval = 600) {
         waitTask?.cancel()
+        let manager = self.manager
         waitTask = Task { [weak self] in
-            guard let self else { return }
             do {
                 let status = try await Task.detached(priority: .userInitiated) {
-                    try self.manager.waitRunning(timeoutMs: UInt64(timeout * 1000))
+                    try manager.waitRunning(timeoutMs: UInt64(timeout * 1000))
                 }.value
+                guard !Task.isCancelled, let self else { return }
                 await MainActor.run { self.apply(status) }
             } catch {
+                guard !Task.isCancelled, let self else { return }
                 await MainActor.run { self.fail(error) }
             }
         }
@@ -120,15 +123,25 @@ final class TailscaleModel {
 
     /// Foreground hook: probe the loopback listener and restart the node if it
     /// is stale (the OS can reclaim it while suspended). Identity persists in
-    /// the state dir, so no re-login is needed.
+    /// the state dir, so no re-login is needed. The probe/restart can block
+    /// for seconds, so it runs off the main actor.
     func onForeground() {
         guard phase != .idle, phase != .starting else { return }
-        do {
-            apply(try manager.onForeground())
-        } catch {
-            // A stale node that cannot be revived: fall back to a fresh start
-            // from the same state dir.
-            start()
+        foregroundTask?.cancel()
+        let manager = self.manager
+        foregroundTask = Task { [weak self] in
+            do {
+                let status = try await Task.detached(priority: .userInitiated) {
+                    try manager.onForeground()
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                await MainActor.run { self.apply(status) }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                // A stale node that cannot be revived: fall back to a fresh
+                // start from the same state dir.
+                await MainActor.run { self.start() }
+            }
         }
     }
 
@@ -136,6 +149,9 @@ final class TailscaleModel {
     func signOut() {
         pollTask?.cancel()
         waitTask?.cancel()
+        waitTask = nil
+        foregroundTask?.cancel()
+        foregroundTask = nil
         do {
             try manager.signOut()
             phase = .idle

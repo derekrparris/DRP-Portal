@@ -205,6 +205,12 @@ pub fn decode_copy_rect(fb: &mut Framebuffer, rect: Rect, payload: &mut Reader<'
     Ok(())
 }
 
+/// Convert one wire pixel to BGRA8888.
+pub fn pixel_to_bgra(pf: &PixelFormat, bytes: &[u8]) -> [u8; 4] {
+    let (r, g, b) = pixel_to_rgb(pf, bytes);
+    [b, g, r, 255]
+}
+
 /// Decode a Hextile rectangle.
 pub fn decode_hextile(
     fb: &mut Framebuffer,
@@ -228,52 +234,42 @@ pub fn decode_hextile(
                 let data = payload.bytes(n)?;
                 let mut bgra = vec![0u8; tw * th * 4];
                 for i in 0..tw * th {
-                    let (r, g, b) = pixel_to_rgb(pf, &data[i * bpp..(i + 1) * bpp]);
-                    bgra[i * 4] = b;
-                    bgra[i * 4 + 1] = g;
-                    bgra[i * 4 + 2] = r;
-                    bgra[i * 4 + 3] = 255;
+                    let px = pixel_to_bgra(pf, &data[i * bpp..(i + 1) * bpp]);
+                    bgra[i * 4..i * 4 + 4].copy_from_slice(&px);
                 }
                 fb.put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
             } else {
                 if sub & 0x02 != 0 {
                     let px = payload.bytes(bpp)?;
-                    let (r, g, b) = pixel_to_rgb(pf, px);
-                    bg = [b, g, r, 255];
+                    bg = pixel_to_bgra(pf, px);
                 }
                 if sub & 0x04 != 0 {
                     let px = payload.bytes(bpp)?;
-                    let (r, g, b) = pixel_to_rgb(pf, px);
-                    fg = [b, g, r, 255];
+                    fg = pixel_to_bgra(pf, px);
                 }
                 // Fill with background.
                 let mut bgra = vec![0u8; tw * th * 4];
-                for i in 0..tw * th {
-                    bgra[i * 4..i * 4 + 4].copy_from_slice(&bg);
+                for chunk in bgra.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&bg);
                 }
                 if sub & 0x08 != 0 {
                     // AnySubrects: u8 count, then each subrect.
                     let count = payload.u8()?;
                     for _ in 0..count {
-                        let (sx, sy, sw, sh) = if sub & 0x10 != 0 {
-                            let xy = payload.u8()?;
-                            let wh = payload.u8()?;
-                            (
-                                (xy >> 4) as usize,
-                                (xy & 0x0f) as usize,
-                                ((wh >> 4) + 1) as usize,
-                                ((wh & 0x0f) + 1) as usize,
-                            )
-                        } else {
-                            (0, 0, tw, th)
-                        };
-                        let color = if sub & 0x20 != 0 {
+                        // RFC 6143: SubrectsColoured (0x10) means each subrect
+                        // starts with its own pixel; otherwise it uses fg.
+                        let color = if sub & 0x10 != 0 {
                             let px = payload.bytes(bpp)?;
-                            let (r, g, b) = pixel_to_rgb(pf, px);
-                            [b, g, r, 255]
+                            pixel_to_bgra(pf, px)
                         } else {
                             fg
                         };
+                        let xy = payload.u8()?;
+                        let wh = payload.u8()?;
+                        let sx = (xy >> 4) as usize;
+                        let sy = (xy & 0x0f) as usize;
+                        let sw = ((wh >> 4) + 1) as usize;
+                        let sh = ((wh & 0x0f) + 1) as usize;
                         for row in 0..sh.min(th.saturating_sub(sy)) {
                             for col in 0..sw.min(tw.saturating_sub(sx)) {
                                 let i = ((sy + row) * tw + sx + col) * 4;
@@ -612,6 +608,40 @@ mod tests {
         let mut r = Reader::new(&payload);
         decode_hextile(&mut fb, &pf32(), Rect::new(0, 0, 2, 2), &mut r).unwrap();
         assert_eq!(&fb.pixels()[12..16], &[10, 11, 12, 255]);
+    }
+
+    #[test]
+    fn hextile_coloured_subrects() {
+        let mut fb = Framebuffer::new(16, 16);
+        let payload = [
+            0x1eu8, 1, 2, 3, 255, // background
+            4, 5, 6, 255, // foreground
+            2,   // two subrects
+            9, 8, 7, 255, 0x21, 0x10, // colour, x=2 y=1, w=2 h=1
+            10, 11, 12, 255, 0x30, 0x00, // colour, x=3 y=0, w=1 h=1
+        ];
+        let mut r = Reader::new(&payload);
+        decode_hextile(&mut fb, &pf32(), Rect::new(0, 0, 16, 16), &mut r).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[1, 2, 3, 255]);
+        assert_eq!(&fb.pixels()[18 * 4..18 * 4 + 4], &[9, 8, 7, 255]);
+        assert_eq!(&fb.pixels()[19 * 4..19 * 4 + 4], &[9, 8, 7, 255]);
+        assert_eq!(&fb.pixels()[3 * 4..3 * 4 + 4], &[10, 11, 12, 255]);
+        assert_eq!(&fb.pixels()[2 * 4..2 * 4 + 4], &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn hextile_uncoloured_subrect_uses_foreground() {
+        let mut fb = Framebuffer::new(16, 16);
+        let payload = [
+            0x0eu8, 1, 2, 3, 255, // background
+            4, 5, 6, 255, // foreground
+            1,   // one subrect
+            0x00, 0x00, // x=0 y=0, w=1 h=1
+        ];
+        let mut r = Reader::new(&payload);
+        decode_hextile(&mut fb, &pf32(), Rect::new(0, 0, 16, 16), &mut r).unwrap();
+        assert_eq!(&fb.pixels()[..4], &[4, 5, 6, 255]);
+        assert_eq!(&fb.pixels()[4..8], &[1, 2, 3, 255]);
     }
 
     #[test]

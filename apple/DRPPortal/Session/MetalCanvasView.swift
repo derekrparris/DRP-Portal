@@ -25,14 +25,17 @@ struct MetalCanvasView: UIViewRepresentable {
         view.isPaused = false
         context.coordinator.attach(to: view)
         context.coordinator.model = model
-        model.onTiles = { [weak coordinator = context.coordinator] in
-            coordinator?.consumeTiles(from: model)
+        model.onTiles = { [weak coordinator = context.coordinator, weak model] in
+            guard let coordinator, let model else { return }
+            coordinator.consumeTiles(from: model)
         }
-        model.onCursor = { [weak coordinator = context.coordinator] in
-            coordinator?.consumeCursor(from: model)
+        model.onCursor = { [weak coordinator = context.coordinator, weak model] in
+            guard let coordinator, let model else { return }
+            coordinator.consumeCursor(from: model)
         }
-        model.onVideoFrame = { [weak coordinator = context.coordinator] in
-            coordinator?.consumeVideoFrame(from: model)
+        model.onVideoFrame = { [weak coordinator = context.coordinator, weak model] in
+            guard let coordinator, let model else { return }
+            coordinator.consumeVideoFrame(from: model)
         }
         // Tiles or frames can arrive between the streaming state and the
         // creation of this view; drain them now rather than waiting for the

@@ -65,6 +65,7 @@ struct RemoteInputView: UIViewRepresentable {
         var model: PortalSessionModel
         weak var view: UIView?
         private var leftDown = false
+        private var lastDragPoint: (x: UInt16, y: UInt16)?
         private var lastScroll: CGPoint = .zero
         private var lastRotation: CGFloat = 0
         private var pinchStartViewport: Viewport?
@@ -133,16 +134,23 @@ struct RemoteInputView: UIViewRepresentable {
         }
 
         @objc func handleDrag(_ g: UIPanGestureRecognizer) {
-            guard let (x, y) = remotePoint(g.location(in: view)) else { return }
+            let point = remotePoint(g.location(in: view))
             switch g.state {
             case .began:
+                guard let (x, y) = point else { return }
                 leftDown = true
+                lastDragPoint = (x, y)
                 model.sendPointer(buttons: 1, x: x, y: y)
             case .changed:
+                guard let (x, y) = point else { return }
+                lastDragPoint = (x, y)
                 model.sendPointer(buttons: leftDown ? 1 : 0, x: x, y: y)
             case .ended, .cancelled, .failed:
+                guard leftDown || point != nil else { return }
+                let release = point ?? lastDragPoint ?? (0, 0)
                 leftDown = false
-                model.sendPointer(buttons: 0, x: x, y: y)
+                lastDragPoint = nil
+                model.sendPointer(buttons: 0, x: release.0, y: release.1)
             default:
                 break
             }

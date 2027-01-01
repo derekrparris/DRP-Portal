@@ -6,7 +6,7 @@
 //! a `SessionListener` callback interface.
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::TileUpdate;
@@ -471,67 +471,78 @@ async fn run_session(
 
     loop {
         // Drain queued commands without blocking the message loop.
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                Command::Key { down, keysym } => {
-                    let _ = session.key_event(down, keysym).await;
-                }
-                Command::Pointer { buttons, x, y } => {
-                    let _ = session.pointer_event(buttons, x, y).await;
-                }
-                Command::PointerClick {
-                    buttons,
-                    x,
-                    y,
-                    clicks,
-                } => {
-                    let _ = session.pointer_click_event(buttons, x, y, clicks).await;
-                }
-                Command::Magnify {
-                    by,
-                    x,
-                    y,
-                    phase,
-                    mask,
-                } => {
-                    let _ = session.magnify_event(by, x, y, phase, mask).await;
-                }
-                Command::Rotate {
-                    degrees,
-                    x,
-                    y,
-                    phase,
-                    mask,
-                } => {
-                    let _ = session.rotate_event(degrees, x, y, phase, mask).await;
-                }
-                Command::LookUp { x, y } => {
-                    let _ = session.look_up_event(x, y).await;
-                }
-                Command::Resize { width, height } => {
-                    let _ = session.request_resize(width, height).await;
-                }
-                Command::CutText(text) => {
-                    let _ = session.client_cut_text(&text).await;
-                }
-                Command::Refresh => {
-                    let _ = session.request_refresh().await;
-                    if let Some(m) = &media {
-                        m.request_keyframe();
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => match cmd {
+                    Command::Key { down, keysym } => {
+                        let _ = session.key_event(down, keysym).await;
                     }
-                }
-                Command::RefreshAppSwitcher => {
-                    let _ = session.request_app_switcher_refresh().await;
-                    if let Some(m) = &media {
-                        m.request_keyframe();
+                    Command::Pointer { buttons, x, y } => {
+                        let _ = session.pointer_event(buttons, x, y).await;
                     }
-                }
-                Command::FallbackToFramebuffer => {
-                    log::warn!("falling back to the High Performance framebuffer");
-                    media = None;
-                    let _ = session.fallback_to_framebuffer().await;
-                }
-                Command::Disconnect => {
+                    Command::PointerClick {
+                        buttons,
+                        x,
+                        y,
+                        clicks,
+                    } => {
+                        let _ = session.pointer_click_event(buttons, x, y, clicks).await;
+                    }
+                    Command::Magnify {
+                        by,
+                        x,
+                        y,
+                        phase,
+                        mask,
+                    } => {
+                        let _ = session.magnify_event(by, x, y, phase, mask).await;
+                    }
+                    Command::Rotate {
+                        degrees,
+                        x,
+                        y,
+                        phase,
+                        mask,
+                    } => {
+                        let _ = session.rotate_event(degrees, x, y, phase, mask).await;
+                    }
+                    Command::LookUp { x, y } => {
+                        let _ = session.look_up_event(x, y).await;
+                    }
+                    Command::Resize { width, height } => {
+                        let _ = session.request_resize(width, height).await;
+                    }
+                    Command::CutText(text) => {
+                        let _ = session.client_cut_text(&text).await;
+                    }
+                    Command::Refresh => {
+                        let _ = session.request_refresh().await;
+                        if let Some(m) = &media {
+                            m.request_keyframe();
+                        }
+                    }
+                    Command::RefreshAppSwitcher => {
+                        let _ = session.request_app_switcher_refresh().await;
+                        if let Some(m) = &media {
+                            m.request_keyframe();
+                        }
+                    }
+                    Command::FallbackToFramebuffer => {
+                        log::warn!("falling back to the High Performance framebuffer");
+                        media = None;
+                        let _ = session.fallback_to_framebuffer().await;
+                    }
+                    Command::Disconnect => {
+                        let _ = session.disconnect().await;
+                        listener.on_event(SessionEventFfi::State {
+                            state: SessionStateFfi::Closed,
+                        });
+                        return;
+                    }
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    log::info!("session handle released; closing connection");
                     let _ = session.disconnect().await;
                     listener.on_event(SessionEventFfi::State {
                         state: SessionStateFfi::Closed,
@@ -543,8 +554,7 @@ async fn run_session(
 
         // Wait for a server message or a command. `next_message_type` is
         // cancel-safe (it consumes a byte only once it has arrived), so the
-        // 50 ms timeout can be dropped without desynchronising the stream;
-        // the rest of the message is then read without a timeout.
+        // 50 ms timeout can be dropped without desynchronising the stream.
         let poll = tokio::time::timeout(
             std::time::Duration::from_millis(50),
             session.next_message_type(),
@@ -554,25 +564,44 @@ async fn run_session(
         // would be starved when the Mac sends no RFB pixels.
         match poll.await {
             Err(_) => {} // timeout
-            Ok(Ok(Some(msg_type))) => match session.handle_message(msg_type).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    listener.on_event(SessionEventFfi::State {
-                        state: SessionStateFfi::Closed,
-                    });
-                    return;
+            Ok(Ok(Some(msg_type))) => {
+                // A half-received message must not hang the whole session
+                // forever (a stalled TCP connection can otherwise freeze the
+                // screen with no error or reconnect).
+                let body = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    session.handle_message(msg_type),
+                )
+                .await;
+                match body {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => {
+                        listener.on_event(SessionEventFfi::State {
+                            state: SessionStateFfi::Closed,
+                        });
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        log::error!("session message error: {e}");
+                        listener.on_event(SessionEventFfi::Error {
+                            message: e.to_string(),
+                        });
+                        listener.on_event(SessionEventFfi::State {
+                            state: SessionStateFfi::Closed,
+                        });
+                        return;
+                    }
+                    Err(_) => {
+                        let message = "timed out reading server message".to_string();
+                        log::error!("{message}");
+                        listener.on_event(SessionEventFfi::Error { message });
+                        listener.on_event(SessionEventFfi::State {
+                            state: SessionStateFfi::Closed,
+                        });
+                        return;
+                    }
                 }
-                Err(e) => {
-                    log::error!("session message error: {e}");
-                    listener.on_event(SessionEventFfi::Error {
-                        message: e.to_string(),
-                    });
-                    listener.on_event(SessionEventFfi::State {
-                        state: SessionStateFfi::Closed,
-                    });
-                    return;
-                }
-            },
+            }
             Ok(Ok(None)) => {
                 listener.on_event(SessionEventFfi::State {
                     state: SessionStateFfi::Closed,
@@ -616,9 +645,10 @@ async fn run_session(
             .await
             {
                 Ok(m) => media = Some(m),
-                Err(e) => listener.on_event(SessionEventFfi::Error {
-                    message: format!("media receivers: {e}"),
-                }),
+                Err(e) => {
+                    log::warn!("media receivers failed: {e}; falling back to framebuffer");
+                    let _ = session.fallback_to_framebuffer().await;
+                }
             }
         }
 
@@ -650,14 +680,12 @@ async fn run_session(
                         timestamp,
                         ssrc,
                     }),
-                    drp_session::media_session::MediaEvent::Error(message) => {
-                        listener.on_event(SessionEventFfi::Error { message })
-                    }
-                    drp_session::media_session::MediaEvent::Stalled(message) => {
-                        // UDP media did not arrive: drop the media session and ask
-                        // the Mac for the High Performance TCP framebuffer again.
+                    drp_session::media_session::MediaEvent::Error(message)
+                    | drp_session::media_session::MediaEvent::Stalled(message) => {
+                        // UDP media failed or went silent: drop the media session and
+                        // ask the Mac for the High Performance TCP framebuffer again.
                         // This is a degradation, not a failed session, so stay streaming.
-                        log::warn!("media stalled: {message}; falling back to framebuffer");
+                        log::warn!("media unavailable: {message}; falling back to framebuffer");
                         media = None;
                         let _ = session.fallback_to_framebuffer().await;
                     }

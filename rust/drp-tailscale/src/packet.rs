@@ -28,8 +28,16 @@ const MAX_PAYLOAD: usize = 1 << 20;
 
 /// The C-side socketpair end wrapped in an async stream.
 pub struct PacketSocket {
-    reader: Mutex<ReadHalf<tokio::net::UnixStream>>,
+    reader: Mutex<PacketReader>,
     writer: Mutex<WriteHalf<tokio::net::UnixStream>>,
+}
+
+struct PacketReader {
+    reader: ReadHalf<tokio::net::UnixStream>,
+    /// Bytes read from the socket that have not yet been returned as a frame.
+    /// Kept across calls so a cancelled `recv_from` does not lose a partial
+    /// header or payload.
+    buf: Vec<u8>,
 }
 
 impl PacketSocket {
@@ -63,7 +71,10 @@ impl PacketSocket {
         let stream = tokio::net::UnixStream::from_std(std_stream)?;
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
-            reader: Mutex::new(reader),
+            reader: Mutex::new(PacketReader {
+                reader,
+                buf: Vec::with_capacity(HEADER_LEN + 2048),
+            }),
             writer: Mutex::new(writer),
         })
     }
@@ -86,33 +97,93 @@ impl PacketSocket {
     }
 
     /// Receive one datagram, returning its source address and payload length.
+    /// Cancel-safe: partial frames stay buffered inside the socket.
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(SocketAddr, usize)> {
         // Hold the reader lock across header + payload so frames never interleave.
         let mut guard = self.reader.lock().await;
-        let mut header = [0u8; HEADER_LEN];
-        guard.read_exact(&mut header).await?;
-        let mut ip = [0u8; 16];
-        ip.copy_from_slice(&header[0..16]);
-        let v6 = Ipv6Addr::from(ip);
-        let port = u16::from_be_bytes([header[16], header[17]]);
-        let addr = if let Some(v4) = v6.to_ipv4_mapped() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::from(v4.octets())), port)
-        } else {
-            SocketAddr::new(IpAddr::V6(v6), port)
-        };
-        let len = u32::from_be_bytes([header[18], header[19], header[20], header[21]]) as usize;
-        if len > MAX_PAYLOAD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("packet length {len} exceeds {MAX_PAYLOAD}"),
-            ));
+        loop {
+            if let Some((addr, start, total)) = parse_frame(&guard.buf)? {
+                let len = total - start;
+                let n = len.min(buf.len());
+                buf[..n].copy_from_slice(&guard.buf[start..start + n]);
+                guard.buf.drain(..total);
+                return Ok((addr, n));
+            }
+            let mut tmp = [0u8; 16 * 1024];
+            let read = guard.reader.read(&mut tmp).await?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "packet socket closed",
+                ));
+            }
+            guard.buf.extend_from_slice(&tmp[..read]);
         }
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            guard.read_exact(&mut payload).await?;
-        }
-        let n = len.min(buf.len());
-        buf[..n].copy_from_slice(&payload[..n]);
-        Ok((addr, n))
+    }
+}
+
+/// Parse the frame header at the start of `buf`: `Ok(None)` when more bytes
+/// are needed, otherwise `(source, payload_start, frame_end)`.
+fn parse_frame(buf: &[u8]) -> io::Result<Option<(SocketAddr, usize, usize)>> {
+    if buf.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let mut ip = [0u8; 16];
+    ip.copy_from_slice(&buf[0..16]);
+    let v6 = Ipv6Addr::from(ip);
+    let port = u16::from_be_bytes([buf[16], buf[17]]);
+    let addr = if let Some(v4) = v6.to_ipv4_mapped() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::from(v4.octets())), port)
+    } else {
+        SocketAddr::new(IpAddr::V6(v6), port)
+    };
+    let len = u32::from_be_bytes([buf[18], buf[19], buf[20], buf[21]]) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("packet length {len} exceeds {MAX_PAYLOAD}"),
+        ));
+    }
+    let total = HEADER_LEN + len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((addr, HEADER_LEN, total)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ip: [u8; 16], port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ip);
+        out.extend_from_slice(&port.to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn parse_frame_waits_for_complete_header_and_payload() {
+        let ip = [0u8; 10]
+            .into_iter()
+            .chain([0xff, 0xff, 100, 64, 0, 1])
+            .collect::<Vec<_>>();
+        let ip: [u8; 16] = ip.try_into().unwrap();
+        let full = frame(ip, 5901, b"hello");
+        assert!(parse_frame(&full[..HEADER_LEN - 1]).unwrap().is_none());
+        assert!(parse_frame(&full[..HEADER_LEN + 2]).unwrap().is_none());
+        let (addr, start, total) = parse_frame(&full).unwrap().expect("complete frame");
+        assert_eq!(addr.port(), 5901);
+        assert_eq!(&full[start..total], b"hello");
+    }
+
+    #[test]
+    fn parse_frame_rejects_oversized_payload() {
+        let mut header = vec![0u8; HEADER_LEN];
+        header[18..22].copy_from_slice(&((MAX_PAYLOAD + 1) as u32).to_be_bytes());
+        let err = parse_frame(&header).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

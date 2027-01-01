@@ -167,8 +167,8 @@ impl TailscaleManager {
             let _ = node.set_log_discard();
         }
         node.start()?;
-        transport::set_tailscale_node(node.clone());
         let status = node.status()?;
+        transport::set_tailscale_node(node.clone());
         st.node = Some(node);
         Ok(status.into())
     }
@@ -209,10 +209,13 @@ impl TailscaleManager {
     /// is stale (the OS can reclaim the loopback TCP listener while suspended).
     /// Identity persists in the state dir, so no re-login is needed.
     pub fn on_foreground(&self) -> Result<TailscaleStatusFfi, TailscaleErrorFfi> {
-        let st = self.state.lock().map_err(|_| TailscaleErrorFfi::Failed {
-            message: "tailscale manager lock poisoned".into(),
-        })?;
-        let node = st.node.clone().ok_or_else(|| TailscaleErrorFfi::Failed {
+        let node = {
+            let st = self.state.lock().map_err(|_| TailscaleErrorFfi::Failed {
+                message: "tailscale manager lock poisoned".into(),
+            })?;
+            st.node.clone()
+        }
+        .ok_or_else(|| TailscaleErrorFfi::Failed {
             message: "tailscale node is not started".into(),
         })?;
         if node.is_closed() {
@@ -222,7 +225,9 @@ impl TailscaleManager {
         }
         // A live loopback listener means the node is healthy; a failed TCP
         // connect means the listener was reclaimed while suspended and the
-        // address is permanently stale.
+        // address is permanently stale. Do this outside the manager lock so
+        // status()/is_running() from the UI do not block behind the probe and
+        // node restart.
         let loopback_alive = node
             .loopback()
             .map(|lb| drp_tailscale::probe_loopback_blocking(&lb.addr))

@@ -484,7 +484,7 @@ async fn audio_loop(
             }
             Err(SrtpError::Rtcp) | Err(SrtpError::Stale) => {}
             Err(e) => {
-                push_event(&events, MediaEvent::Error(format!("audio srtp: {e}")));
+                log::warn!("audio srtp: {e}");
             }
         }
     }
@@ -521,6 +521,16 @@ async fn video_loop(
     const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
     while !shutdown.load(Ordering::SeqCst) {
+        // No authentic video packet for the stall timeout: report once so the
+        // caller can fall back to the TCP framebuffer. Checked every iteration
+        // (including silence), not only after a packet arrives.
+        if !stalled_reported && last_authentic.elapsed() >= STALL_TIMEOUT {
+            stalled_reported = true;
+            push_event(
+                &events,
+                MediaEvent::Stalled(format!("no media packet for {}s", STALL_TIMEOUT.as_secs())),
+            );
+        }
         // A receiver report once a second keeps the leg alive (and, over
         // SOCKS5 UDP, tells the proxy our datagram source address so it can
         // forward the Mac's datagrams back to us). Send it even when nothing
@@ -557,7 +567,11 @@ async fn video_loop(
             continue;
         }
         if (200..=207).contains(&buf[1]) {
-            let _ = rtcp.authenticate(&buf[..n]);
+            // An authenticated report from the Mac keeps the leg alive even
+            // when the screen is idle and no video packets are sent.
+            if rtcp.authenticate(&buf[..n]).is_ok() {
+                last_authentic = tokio::time::Instant::now();
+            }
             continue;
         }
         let data = &mut buf[..n];
@@ -570,35 +584,34 @@ async fn video_loop(
                 if media_ssrc.load(Ordering::Relaxed) == 0 {
                     media_ssrc.store(header.ssrc, Ordering::Relaxed);
                 }
-                if !reorder.accept(&header) {
-                    continue;
-                }
-                let payload = &data[header.payload.0..header.payload.1];
-                match depacketizer.push(&header, payload) {
-                    PushResult::Unit(nals) => {
-                        let irap = has_irap(&nals);
-                        if irap {
-                            saw_keyframe = true;
+                let payload = data[header.payload.0..header.payload.1].to_vec();
+                for (header, payload) in reorder.push(header, payload) {
+                    match depacketizer.push(&header, &payload) {
+                        PushResult::Unit(nals) => {
+                            let irap = has_irap(&nals);
+                            if irap {
+                                saw_keyframe = true;
+                            }
+                            push_event(
+                                &events,
+                                MediaEvent::VideoAccessUnit {
+                                    nals,
+                                    timestamp: header.timestamp,
+                                    ssrc: header.ssrc,
+                                    don: depacketizer.don,
+                                    irap,
+                                },
+                            );
                         }
-                        push_event(
-                            &events,
-                            MediaEvent::VideoAccessUnit {
-                                nals,
-                                timestamp: header.timestamp,
-                                ssrc: header.ssrc,
-                                don: depacketizer.don,
-                                irap,
-                            },
-                        );
+                        PushResult::Lost => {
+                            // Ask the Mac for a keyframe (PLI) so the decoder can resync.
+                            let pli = rtcp_pli(viewer_ssrc, media_ssrc.load(Ordering::Relaxed));
+                            let protected = sender.lock().await.protect(&pli);
+                            let _ = socket.send(&protected).await;
+                            last_pli = tokio::time::Instant::now();
+                        }
+                        PushResult::Pending | PushResult::Ignored => {}
                     }
-                    PushResult::Lost => {
-                        // Ask the Mac for a keyframe (PLI) so the decoder can resync.
-                        let pli = rtcp_pli(viewer_ssrc, media_ssrc.load(Ordering::Relaxed));
-                        let protected = sender.lock().await.protect(&pli);
-                        let _ = socket.send(&protected).await;
-                        last_pli = tokio::time::Instant::now();
-                    }
-                    PushResult::Pending | PushResult::Ignored => {}
                 }
                 // No keyframe yet: ask for one at most once a second so the
                 // decoder can start.
@@ -611,18 +624,8 @@ async fn video_loop(
             }
             Err(SrtpError::Rtcp) | Err(SrtpError::Stale) => {}
             Err(e) => {
-                push_event(&events, MediaEvent::Error(format!("video srtp: {e}")));
+                log::warn!("video srtp: {e}");
             }
-        }
-
-        // No authentic video packet for the stall timeout: report once so the
-        // caller can fall back to the TCP framebuffer.
-        if !stalled_reported && last_authentic.elapsed() >= STALL_TIMEOUT {
-            stalled_reported = true;
-            push_event(
-                &events,
-                MediaEvent::Stalled(format!("no media packet for {}s", STALL_TIMEOUT.as_secs())),
-            );
         }
     }
 }

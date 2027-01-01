@@ -28,6 +28,38 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::record_io::{PrefixReader, RecordReader, RecordWriter};
 use crate::transport::{self, Connection, TransportError, TransportKind};
 
+/// Upper bounds for server-controlled allocations. A broken or hostile server
+/// must not be able to make a session allocate unbounded memory.
+const MAX_FRAMEBUFFER_PIXELS: usize = 40_000_000;
+const MAX_RECT_BYTES: usize = MAX_FRAMEBUFFER_PIXELS * 4;
+const MAX_SERVER_NAME_BYTES: usize = 64 * 1024;
+const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_UNCOMPRESSED: usize = 64 * 1024 * 1024;
+const MAX_CURSOR_PIXELS: usize = 512 * 512;
+
+fn check_framebuffer_size(width: usize, height: usize) -> Result<(), SessionError> {
+    if width == 0 || height == 0 {
+        return Err(SessionError::Protocol(format!(
+            "invalid framebuffer size {width}x{height}"
+        )));
+    }
+    match width.checked_mul(height) {
+        Some(pixels) if pixels <= MAX_FRAMEBUFFER_PIXELS => Ok(()),
+        _ => Err(SessionError::Protocol(format!(
+            "framebuffer {width}x{height} exceeds the supported size"
+        ))),
+    }
+}
+
+fn check_payload_len(kind: &str, len: usize) -> Result<(), SessionError> {
+    if len > MAX_RECT_BYTES {
+        return Err(SessionError::Protocol(format!(
+            "{kind} payload {len} exceeds {MAX_RECT_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
 /// High-level session state surfaced to the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -447,14 +479,15 @@ impl Session {
         // 3. Authentication
         let method = self.authenticate(security_type, options).await?;
 
-        // 4. SecurityResult. Not sent for type None outside Apple 3.889, and
-        // already consumed inside the type-33 exchange (it follows the proof
-        // blob in the same frame).
+        // 4. SecurityResult. Type None gets a SecurityResult only in RFB 3.8
+        // (3.3/3.7 and Apple 003.889 omit it). It is already consumed inside
+        // the type-33 exchange (it follows the proof blob in the same frame).
         let result_consumed = security_type == SecurityType::AppleRsaSrp;
-        if !result_consumed
-            && !(security_type == SecurityType::None
-                && !matches!(version, ProtocolVersion::Apple3_889))
-        {
+        let has_result = match security_type {
+            SecurityType::None => matches!(version, ProtocolVersion::V3_8),
+            _ => true,
+        };
+        if !result_consumed && has_result {
             let raw = self.read_exact(4).await?;
             let mut r = Reader::new(&raw);
             match SecurityResult::parse(&mut r, version)
@@ -486,11 +519,17 @@ impl Session {
         self.write_all(&[client_init]).await?;
         let width = self.read_u16().await?;
         let height = self.read_u16().await?;
+        check_framebuffer_size(width as usize, height as usize)?;
         let pf_raw = self.read_exact(16).await?;
         let mut r = Reader::new(&pf_raw);
         let pixel_format =
             PixelFormat::parse(&mut r).map_err(|e| SessionError::Protocol(e.to_string()))?;
         let name_len = self.read_u32().await? as usize;
+        if name_len > MAX_SERVER_NAME_BYTES {
+            return Err(SessionError::Protocol(format!(
+                "server name length {name_len} exceeds {MAX_SERVER_NAME_BYTES}"
+            )));
+        }
         let raw_name = self.read_exact(name_len).await?;
         let server = ServerInit::from_raw_name(width, height, pixel_format, &raw_name);
 
@@ -909,6 +948,11 @@ impl Session {
             messages::s2c::SERVER_CUT_TEXT => {
                 let _pad = self.read_exact(3).await?;
                 let len = self.read_u32().await? as usize;
+                if len > MAX_CLIPBOARD_BYTES {
+                    return Err(SessionError::Protocol(format!(
+                        "server clipboard length {len} exceeds {MAX_CLIPBOARD_BYTES}"
+                    )));
+                }
                 let text = String::from_utf8_lossy(&self.read_exact(len).await?).to_string();
                 self.events.push(SessionEvent::Clipboard(text));
             }
@@ -943,6 +987,14 @@ impl Session {
                 header.push(msg_type);
                 header.extend_from_slice(&rest);
                 let cs = ClipboardSend::parse(&header)?;
+                if cs.compressed_size as usize > MAX_CLIPBOARD_BYTES
+                    || cs.uncompressed_size as usize > MAX_CLIPBOARD_UNCOMPRESSED
+                {
+                    return Err(SessionError::Protocol(format!(
+                        "clipboard-send sizes {}/{} exceed limits",
+                        cs.compressed_size, cs.uncompressed_size
+                    )));
+                }
                 let compressed = self.read_exact(cs.compressed_size as usize).await?;
                 let archive = if cs.uncompressed_size == 0 {
                     Vec::new()
@@ -969,6 +1021,79 @@ impl Session {
         Ok(true)
     }
 
+    /// Decode one HEXTILE rectangle directly from the stream. Hextile has no
+    /// length prefix, so its size is known only as tiles are parsed; reading a
+    /// fixed maximum would over-read into the next message.
+    async fn handle_hextile(&mut self, rect: Rect) -> Result<(), SessionError> {
+        let bpp = self.pixel_format.bytes_per_pixel();
+        let mut bg = [0u8; 4];
+        let mut fg = [0u8; 4];
+        let mut y = 0usize;
+        while y < rect.height {
+            let th = 16.min(rect.height - y);
+            let mut x = 0usize;
+            while x < rect.width {
+                let tw = 16.min(rect.width - x);
+                let sub = self.read_u8().await?;
+                if sub & 0x01 != 0 {
+                    let data = self.read_exact(tw * th * bpp).await?;
+                    let mut bgra = vec![0u8; tw * th * 4];
+                    for i in 0..tw * th {
+                        let px = encodings::pixel_to_bgra(
+                            &self.pixel_format,
+                            &data[i * bpp..(i + 1) * bpp],
+                        );
+                        bgra[i * 4..i * 4 + 4].copy_from_slice(&px);
+                    }
+                    self.framebuffer
+                        .put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
+                } else {
+                    if sub & 0x02 != 0 {
+                        let px = self.read_exact(bpp).await?;
+                        bg = encodings::pixel_to_bgra(&self.pixel_format, &px);
+                    }
+                    if sub & 0x04 != 0 {
+                        let px = self.read_exact(bpp).await?;
+                        fg = encodings::pixel_to_bgra(&self.pixel_format, &px);
+                    }
+                    let mut bgra = vec![0u8; tw * th * 4];
+                    for chunk in bgra.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&bg);
+                    }
+                    if sub & 0x08 != 0 {
+                        let count = self.read_u8().await?;
+                        for _ in 0..count {
+                            let color = if sub & 0x10 != 0 {
+                                let px = self.read_exact(bpp).await?;
+                                encodings::pixel_to_bgra(&self.pixel_format, &px)
+                            } else {
+                                fg
+                            };
+                            let xy = self.read_u8().await?;
+                            let wh = self.read_u8().await?;
+                            let sx = (xy >> 4) as usize;
+                            let sy = (xy & 0x0f) as usize;
+                            let sw = ((wh >> 4) + 1) as usize;
+                            let sh = ((wh & 0x0f) + 1) as usize;
+                            for row in 0..sh.min(th.saturating_sub(sy)) {
+                                for col in 0..sw.min(tw.saturating_sub(sx)) {
+                                    let i = ((sy + row) * tw + sx + col) * 4;
+                                    bgra[i..i + 4].copy_from_slice(&color);
+                                }
+                            }
+                        }
+                    }
+                    self.framebuffer
+                        .put_rect(rect.x + x, rect.y + y, tw, th, &bgra);
+                }
+                x += tw;
+            }
+            y += th;
+        }
+        self.framebuffer.mark_dirty(rect);
+        Ok(())
+    }
+
     async fn handle_rect(&mut self) -> Result<RectOutcome, SessionError> {
         let raw = self.read_exact(12).await?;
         let mut r = Reader::new(&raw);
@@ -979,10 +1104,42 @@ impl Session {
             h.width as usize,
             h.height as usize,
         );
+        let pixel_rect = matches!(
+            h.encoding,
+            encoding::RAW
+                | encoding::COPY_RECT
+                | encoding::HEXTILE
+                | encoding::ZRLE
+                | encoding::ZLIB
+                | encoding::APPLE_ZLIB_4BIT
+                | encoding::APPLE_ZLIB_8BIT
+                | encoding::APPLE_ZLIB_16BIT
+        );
+        if pixel_rect
+            && !rect.is_empty()
+            && (rect.right() > self.framebuffer.width()
+                || rect.bottom() > self.framebuffer.height())
+        {
+            return Err(SessionError::Protocol(format!(
+                "rect {}x{}+{}+{} outside framebuffer {}x{}",
+                rect.width,
+                rect.height,
+                rect.x,
+                rect.y,
+                self.framebuffer.width(),
+                self.framebuffer.height()
+            )));
+        }
         match h.encoding {
             encoding::RAW => {
                 let bpp = self.pixel_format.bytes_per_pixel();
-                let data = self.read_exact(rect.width * rect.height * bpp).await?;
+                let size = rect
+                    .width
+                    .checked_mul(rect.height)
+                    .and_then(|p| p.checked_mul(bpp))
+                    .ok_or_else(|| SessionError::Protocol("raw rect size overflow".into()))?;
+                check_payload_len("raw", size)?;
+                let data = self.read_exact(size).await?;
                 encodings::decode_raw(&mut self.framebuffer, &self.pixel_format, rect, &data)?;
                 Ok(RectOutcome::Pixels)
             }
@@ -993,15 +1150,12 @@ impl Session {
                 Ok(RectOutcome::Pixels)
             }
             encoding::HEXTILE => {
-                let bpp = self.pixel_format.bytes_per_pixel();
-                let max = rect.width.div_ceil(16) * rect.height.div_ceil(16) * (1 + 16 * 16 * bpp);
-                let data = self.read_exact(max).await?;
-                let mut r = Reader::new(&data);
-                encodings::decode_hextile(&mut self.framebuffer, &self.pixel_format, rect, &mut r)?;
+                self.handle_hextile(rect).await?;
                 Ok(RectOutcome::Pixels)
             }
             encoding::ZRLE => {
                 let len = self.read_u32().await? as usize;
+                check_payload_len("zrle", len)?;
                 let data = self.read_exact(len).await?;
                 encodings::decode_zrle(
                     &mut self.framebuffer,
@@ -1014,6 +1168,7 @@ impl Session {
             }
             encoding::ZLIB => {
                 let len = self.read_u32().await? as usize;
+                check_payload_len("zlib", len)?;
                 let data = self.read_exact(len).await?;
                 encodings::decode_zlib(
                     &mut self.framebuffer,
@@ -1025,6 +1180,7 @@ impl Session {
                 Ok(RectOutcome::Pixels)
             }
             encoding::DESKTOP_SIZE => {
+                check_framebuffer_size(rect.width, rect.height)?;
                 self.framebuffer.resize(rect.width, rect.height);
                 self.events.push(SessionEvent::Resize(h.width, h.height));
                 if self.apple_auto_update {
@@ -1044,6 +1200,12 @@ impl Session {
                 Ok(RectOutcome::Metadata)
             }
             encoding::CURSOR | encoding::X_CURSOR => {
+                if rect.width.saturating_mul(rect.height) > MAX_CURSOR_PIXELS {
+                    return Err(SessionError::Protocol(format!(
+                        "cursor {}x{} is too large",
+                        rect.width, rect.height
+                    )));
+                }
                 let bpp = self.pixel_format.bytes_per_pixel();
                 let pixels = rect.width * rect.height * bpp;
                 let mask = rect.width.div_ceil(8) * rect.height;
@@ -1068,6 +1230,7 @@ impl Session {
             // ── Apple High Performance encodings ──────────────────────────
             encoding::APPLE_ZLIB_4BIT => {
                 let len = self.read_u32().await? as usize;
+                check_payload_len("apple-zlib-4bit", len)?;
                 let data = self.read_exact(len).await?;
                 let stream = self.apple_codecs.low.get_or_insert_with(ZlibStream::new);
                 apple_encodings::decode_apple_1bit(&mut self.framebuffer, rect, stream, &data)?;
@@ -1075,6 +1238,7 @@ impl Session {
             }
             encoding::APPLE_ZLIB_8BIT => {
                 let len = self.read_u32().await? as usize;
+                check_payload_len("apple-zlib-8bit", len)?;
                 let data = self.read_exact(len).await?;
                 let stream = self.apple_codecs.medium.get_or_insert_with(ZlibStream::new);
                 apple_encodings::decode_apple_4bit(&mut self.framebuffer, rect, stream, &data)?;
@@ -1082,6 +1246,7 @@ impl Session {
             }
             encoding::APPLE_ZLIB_16BIT => {
                 let len = self.read_u32().await? as usize;
+                check_payload_len("apple-zlib-16bit", len)?;
                 let data = self.read_exact(len).await?;
                 let stream = self.apple_codecs.high.get_or_insert_with(ZlibStream::new);
                 apple_encodings::decode_apple_16bit(&mut self.framebuffer, rect, stream, &data)?;
@@ -1108,10 +1273,17 @@ impl Session {
             }
             encoding::APPLE_CURSOR => {
                 // u32 cache_id || u32 compressed_len || zlib_payload
+                if rect.width.saturating_mul(rect.height) > MAX_CURSOR_PIXELS {
+                    return Err(SessionError::Protocol(format!(
+                        "apple cursor {}x{} is too large",
+                        rect.width, rect.height
+                    )));
+                }
                 let head = self.read_exact(8).await?;
                 let cache_id = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
                 let compressed_len =
                     u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+                check_payload_len("apple cursor", compressed_len)?;
                 let payload = if compressed_len > 0 {
                     self.read_exact(compressed_len).await?
                 } else {
@@ -1140,6 +1312,9 @@ impl Session {
                     layout.displays.len()
                 );
                 let (w, h) = layout.backing_geometry();
+                if w > 0 && h > 0 {
+                    check_framebuffer_size(w as usize, h as usize)?;
+                }
                 if w > 0
                     && h > 0
                     && (w as usize != self.framebuffer.width()
@@ -1192,9 +1367,15 @@ impl Session {
                 // 3 (error).
                 let len = self.read_u16().await? as usize;
                 let body = self.read_exact(len).await?;
-                let reply = drp_protocol::media_options::parse_media_reply(&body)
-                    .map_err(SessionError::Protocol)?;
-                self.handle_media_reply(reply).await?;
+                match drp_protocol::media_options::parse_media_reply(&body) {
+                    Ok(reply) => self.handle_media_reply(reply).await?,
+                    Err(e) => {
+                        log::warn!("malformed media reply: {e}; using framebuffer");
+                        self.media_ports = None;
+                        self.media_answered = false;
+                        self.fallback_to_framebuffer().await?;
+                    }
+                }
                 Ok(RectOutcome::Metadata)
             }
             encoding::APPLE_CURSOR_POS => Ok(RectOutcome::Metadata),
@@ -1245,6 +1426,12 @@ impl Session {
             hotspot_y: cached.hotspot_y,
             bgra: cached.bitmap.bgra.clone(),
         };
+        if !self.apple_cursors.contains_key(&cursor.cache_id)
+            && self.apple_cursors.len() >= 64
+            && let Some((&oldest, _)) = self.apple_cursors.iter().next()
+        {
+            self.apple_cursors.remove(&oldest);
+        }
         self.apple_cursors.insert(cursor.cache_id, cached);
         self.cursor = Some(image.clone());
         self.events.push(SessionEvent::Cursor(image));
@@ -1398,9 +1585,12 @@ impl Session {
                 if let Some(st) = self.media_offer.as_mut() {
                     st.offer_out = false;
                 }
-                return Err(SessionError::Protocol(format!(
-                    "media stream refused (type {kind}, sub-code {sub_code})"
-                )));
+                log::warn!(
+                    "media stream refused (type {kind}, sub-code {sub_code}); using framebuffer"
+                );
+                self.media_ports = None;
+                self.media_answered = false;
+                self.fallback_to_framebuffer().await?;
             }
             MediaReply::Other(kind) => {
                 log::debug!("media reply type {kind} ignored");

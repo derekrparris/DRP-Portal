@@ -43,8 +43,15 @@ struct AddHostSheet: View {
         _transport = State(initialValue: host?.transport ?? .direct)
     }
 
+    private var parsedPort: UInt16? {
+        guard let value = UInt16(port.trimmingCharacters(in: .whitespaces)), value > 0 else {
+            return nil
+        }
+        return value
+    }
+
     private var canSave: Bool {
-        !address.trimmingCharacters(in: .whitespaces).isEmpty && (Int(port) ?? 0) > 0
+        !address.trimmingCharacters(in: .whitespaces).isEmpty && parsedPort != nil
     }
 
     var body: some View {
@@ -140,10 +147,14 @@ struct AddHostSheet: View {
     }
 
     private func testConnection() {
+        guard let portValue = parsedPort else {
+            probeState = .failed("Port must be between 1 and 65535.")
+            return
+        }
         probeState = .running
         let options = ConnectOptionsFfi(
             host: address.trimmingCharacters(in: .whitespaces),
-            port: UInt16(Int(port) ?? 5900),
+            port: portValue,
             username: username,
             password: password,
             authMode: Self.authMode(authMode),
@@ -197,7 +208,7 @@ struct AddHostSheet: View {
     private func save() {
         let trimmedAddress = address.trimmingCharacters(in: .whitespaces)
         let finalName = name.isEmpty ? trimmedAddress : name
-        let finalPort = Int(port) ?? 5900
+        let finalPort = Int(parsedPort ?? 5900)
         if let host {
             host.name = finalName
             host.address = trimmedAddress

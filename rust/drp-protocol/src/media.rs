@@ -21,6 +21,12 @@
 
 use crate::srtp::RtpHeader;
 
+/// Cap on a reassembled HEVC access unit; a broken stream must not grow the
+/// depacketizer buffers without bound.
+const MAX_ACCESS_UNIT_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on a single fragmented NAL unit.
+const MAX_FRAGMENT_BYTES: usize = 16 * 1024 * 1024;
+
 /// RTP payload type for HEVC video.
 pub const PAYLOAD_HEVC: u8 = 100;
 /// RTP payload type for AAC-ELD audio.
@@ -192,6 +198,12 @@ impl HevcDepacketizer {
                         self.damaged = true;
                         return;
                     }
+                    if self.unit_bytes().saturating_add(size) > MAX_ACCESS_UNIT_BYTES {
+                        self.damaged = true;
+                        self.unit.clear();
+                        self.fragment = None;
+                        return;
+                    }
                     self.unit.push(rest[2..2 + size].to_vec());
                     rest = &rest[2 + size..];
                 }
@@ -200,25 +212,56 @@ impl HevcDepacketizer {
                 let fu = payload[2];
                 let (start, end, kind) = (fu & 0x80 != 0, fu & 0x40 != 0, fu & 0x3f);
                 if start {
+                    if rest.len().saturating_add(2) > MAX_FRAGMENT_BYTES
+                        || self.unit_bytes().saturating_add(rest.len() + 2) > MAX_ACCESS_UNIT_BYTES
+                    {
+                        self.damaged = true;
+                        self.fragment = None;
+                        return;
+                    }
                     let mut nal = vec![(payload[0] & 0x81) | (kind << 1), payload[1]];
                     nal.extend_from_slice(rest);
                     self.fragment = Some(nal);
-                } else if let Some(nal) = self.fragment.as_mut() {
-                    nal.extend_from_slice(rest);
+                } else if self.fragment.is_some() {
+                    let too_big = self.fragment.as_ref().is_some_and(|nal| {
+                        nal.len().saturating_add(rest.len()) > MAX_FRAGMENT_BYTES
+                    });
+                    if too_big {
+                        self.damaged = true;
+                        self.fragment = None;
+                        return;
+                    }
+                    if let Some(nal) = self.fragment.as_mut() {
+                        nal.extend_from_slice(rest);
+                    }
                 } else {
                     self.damaged = true;
                     return;
                 }
                 if end && let Some(nal) = self.fragment.take() {
-                    self.unit.push(nal);
+                    if self.unit_bytes().saturating_add(nal.len()) > MAX_ACCESS_UNIT_BYTES {
+                        self.damaged = true;
+                        self.unit.clear();
+                    } else {
+                        self.unit.push(nal);
+                    }
                 }
             }
             _ => {
+                if self.unit_bytes().saturating_add(2 + rest.len()) > MAX_ACCESS_UNIT_BYTES {
+                    self.damaged = true;
+                    self.unit.clear();
+                    return;
+                }
                 let mut nal = payload[..2].to_vec();
                 nal.extend_from_slice(rest);
                 self.unit.push(nal);
             }
         }
+    }
+
+    fn unit_bytes(&self) -> usize {
+        self.unit.iter().map(Vec::len).sum()
     }
 }
 
@@ -238,14 +281,18 @@ pub enum PushResult {
 /// A small reorder buffer for out-of-order RTP packets.
 ///
 /// UDP datagrams can arrive out of order; the depacketizer treats a sequence
-/// gap as a loss. This buffer holds packets briefly per SSRC and releases
-/// them in sequence order. If a gap persists for `max_wait` packets, the
-/// buffer gives up on the missing packets and continues from the next packet
-/// it has.
+/// gap as a loss. This buffer holds packets per SSRC and releases them in
+/// sequence order. If a gap persists for more than `max_wait` buffered
+/// packets, the buffer gives up on the missing packet and releases the next
+/// packet it has, letting the depacketizer mark the loss.
+struct ReorderStream {
+    ssrc: u32,
+    expected: u16,
+    pending: Vec<(RtpHeader, Vec<u8>)>,
+}
+
 pub struct ReorderBuffer {
-    /// Next expected sequence per SSRC.
-    expected: std::collections::HashMap<u32, u16>,
-    /// How many packets past a gap to hold before giving up on it.
+    streams: Vec<ReorderStream>,
     max_wait: u16,
 }
 
@@ -258,31 +305,72 @@ impl Default for ReorderBuffer {
 impl ReorderBuffer {
     pub fn new(max_wait: usize) -> Self {
         Self {
-            expected: std::collections::HashMap::new(),
-            max_wait: max_wait.min(u16::MAX as usize) as u16,
+            streams: Vec::new(),
+            max_wait: max_wait.clamp(1, u16::MAX as usize) as u16,
         }
     }
 
-    /// Decide whether to accept a packet (sequence not older than expected).
-    /// Out-of-order packets ahead of `expected` are accepted: the depacketizer
-    /// sees them when they arrive and marks the gap as a loss only when the
-    /// sequence moves past it.
-    pub fn accept(&mut self, header: &RtpHeader) -> bool {
-        let expected = *self.expected.entry(header.ssrc).or_insert(header.sequence);
-        let ahead = header.sequence.wrapping_sub(expected);
+    /// Insert one packet and return every packet now ready to decode, in
+    /// sequence order for its SSRC.
+    pub fn push(&mut self, header: RtpHeader, payload: Vec<u8>) -> Vec<(RtpHeader, Vec<u8>)> {
+        let idx = match self.streams.iter().position(|s| s.ssrc == header.ssrc) {
+            Some(i) => i,
+            None => {
+                if self.streams.len() == 8 {
+                    self.streams.remove(0);
+                }
+                self.streams.push(ReorderStream {
+                    ssrc: header.ssrc,
+                    expected: header.sequence,
+                    pending: Vec::new(),
+                });
+                self.streams.len() - 1
+            }
+        };
+        let max_wait = usize::from(self.max_wait);
+        let st = &mut self.streams[idx];
+        let ahead = header.sequence.wrapping_sub(st.expected);
         if ahead >= 0x8000 {
-            // Duplicate or old: drop.
-            return false;
+            // Duplicate or older than a packet already released.
+            return Vec::new();
         }
-        if ahead > self.max_wait {
-            // Too far ahead: treat the gap as lost and move on from here.
-            self.expected
-                .insert(header.ssrc, header.sequence.wrapping_add(1));
-        } else if ahead == 0 {
-            self.expected
-                .insert(header.ssrc, header.sequence.wrapping_add(1));
+        if st
+            .pending
+            .iter()
+            .any(|(h, _)| h.sequence == header.sequence)
+        {
+            return Vec::new();
         }
-        true
+        st.pending.push((header, payload));
+
+        let mut ready = Vec::new();
+        loop {
+            if let Some(pos) = st
+                .pending
+                .iter()
+                .position(|(h, _)| h.sequence == st.expected)
+            {
+                let packet = st.pending.remove(pos);
+                st.expected = st.expected.wrapping_add(1);
+                ready.push(packet);
+                continue;
+            }
+            if st.pending.len() > max_wait {
+                let pos = st
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (h, _))| h.sequence.wrapping_sub(st.expected))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let packet = st.pending.remove(pos);
+                st.expected = packet.0.sequence.wrapping_add(1);
+                ready.push(packet);
+                continue;
+            }
+            break;
+        }
+        ready
     }
 }
 
@@ -496,39 +584,48 @@ mod tests {
     }
 
     #[test]
-    fn reorder_buffer_accepts_in_order_and_drops_duplicates() {
+    fn reorder_buffer_releases_packets_in_sequence_order() {
         let mut rb = ReorderBuffer::new(8);
-        let mut h = header(10, 1000, true);
-        assert!(rb.accept(&h));
-        h.sequence = 11;
-        assert!(rb.accept(&h));
-        // Duplicate/old is dropped.
-        h.sequence = 10;
-        assert!(!rb.accept(&h));
-        // Slightly ahead is accepted (out-of-order).
-        h.sequence = 13;
-        assert!(rb.accept(&h));
-        // Far ahead (past max_wait) is accepted but resets the window.
-        h.sequence = 100;
-        assert!(rb.accept(&h));
-        h.sequence = 101;
-        assert!(rb.accept(&h));
-        h.sequence = 100;
-        assert!(!rb.accept(&h));
+        let seqs = |ready: Vec<(RtpHeader, Vec<u8>)>| -> Vec<u16> {
+            ready.into_iter().map(|(h, _)| h.sequence).collect()
+        };
+        assert_eq!(seqs(rb.push(header(10, 1000, true), vec![10])), vec![10]);
+        assert!(rb.push(header(12, 1000, true), vec![12]).is_empty());
+        assert_eq!(
+            seqs(rb.push(header(11, 1000, true), vec![11])),
+            vec![11, 12]
+        );
+        // Duplicate ahead and old packet are dropped.
+        assert!(rb.push(header(11, 1000, true), vec![99]).is_empty());
+        assert!(rb.push(header(9, 1000, true), vec![9]).is_empty());
+    }
+
+    #[test]
+    fn reorder_buffer_gives_up_on_a_persistent_gap() {
+        let mut rb = ReorderBuffer::new(2);
+        let seqs = |ready: Vec<(RtpHeader, Vec<u8>)>| -> Vec<u16> {
+            ready.into_iter().map(|(h, _)| h.sequence).collect()
+        };
+        assert_eq!(seqs(rb.push(header(1, 1000, true), vec![1])), vec![1]);
+        assert!(rb.push(header(3, 1000, true), vec![3]).is_empty());
+        assert!(rb.push(header(4, 1000, true), vec![4]).is_empty());
+        // A third buffered packet exceeds max_wait=2: 3 is released with the
+        // gap, then 4 and 5 follow in order.
+        assert_eq!(seqs(rb.push(header(5, 1000, true), vec![5])), vec![3, 4, 5]);
     }
 
     #[test]
     fn reorder_buffer_tracks_ssrcs_independently() {
         let mut rb = ReorderBuffer::new(8);
-        let mut h = header(1, 1000, true);
-        h.ssrc = 1;
-        assert!(rb.accept(&h));
-        h.ssrc = 2;
-        h.sequence = 500;
-        assert!(rb.accept(&h));
-        h.ssrc = 1;
-        h.sequence = 2;
-        assert!(rb.accept(&h));
+        let mut h1 = header(1, 1000, true);
+        h1.ssrc = 1;
+        assert_eq!(rb.push(h1, vec![]).len(), 1);
+        let mut h2 = header(500, 1000, true);
+        h2.ssrc = 2;
+        assert_eq!(rb.push(h2, vec![]).len(), 1);
+        let mut h3 = header(2, 1000, true);
+        h3.ssrc = 1;
+        assert_eq!(rb.push(h3, vec![]).len(), 1);
     }
 
     #[test]
