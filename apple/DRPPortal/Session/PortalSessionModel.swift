@@ -204,6 +204,14 @@ final class PortalSessionModel {
 
     func sendKey(down: Bool, keysym: UInt32) {
         session?.keyEvent(down: down, keysym: keysym)
+        if down && keysym == Keysym.escape && appSwitcherActive {
+            appSwitcherActive = false
+            // Let the matching key-up reach the Mac before forcing a screen read.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(30))
+                self?.requestOverviewRefresh()
+            }
+        }
     }
 
     /// Present the on-screen keyboard.
@@ -265,62 +273,81 @@ final class PortalSessionModel {
         releaseStickyModifiers()
     }
 
-    /// Open macOS's app switcher: hold Command and press Tab once. Call
-    /// `cycleAppSwitcher()` to advance to the next app and `endAppSwitcher()`
-    /// to release Command and activate the selection.
+    /// Open macOS's App Exposé with Control+Down. App Exposé stays on screen
+    /// until a window is chosen; `cycleAppSwitcher()` sends Tab to show the
+    /// windows of the next application, and tapping a window on the remote
+    /// screen switches to that app.
     func beginAppSwitcher() {
         guard !appSwitcherActive else { return }
         releaseStickyModifiers()
         appSwitcherActive = true
-        sendKey(down: true, keysym: Keysym.superLeft)
-        sendKey(down: true, keysym: Keysym.tab)
-        sendKey(down: false, keysym: Keysym.tab)
-        startAppSwitcherRefreshes()
+        sendKey(down: true, keysym: Keysym.controlLeft)
+        sendKey(down: true, keysym: Keysym.down)
+        sendKey(down: false, keysym: Keysym.down)
+        sendKey(down: false, keysym: Keysym.controlLeft)
+        requestOverviewRefresh()
     }
 
-    /// Advance the open app switcher to the next app (Command+Tab).
+    /// In App Exposé, Tab cycles through the open applications' windows.
     func cycleAppSwitcher() {
         guard appSwitcherActive else { return }
         sendKey(down: true, keysym: Keysym.tab)
         sendKey(down: false, keysym: Keysym.tab)
+        requestOverviewRefresh()
     }
 
-    /// Release Command to activate the app selected in the switcher.
-    func endAppSwitcher() {
-        guard appSwitcherActive else { return }
-        sendKey(down: false, keysym: Keysym.superLeft)
-        appSwitcherActive = false
-        cancelAppSwitcherRefresh()
-        guard phase == .streaming else { return }
-        appSwitcherRefreshTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(160))
-            guard let self, !Task.isCancelled else { return }
-            self.session?.requestAppSwitcherRefresh()
+    /// One tap on the toolbar control: open App Exposé, then advance one
+    /// application per tap while it is open.
+    func appSwitcherTapped() {
+        if appSwitcherActive {
+            cycleAppSwitcher()
+        } else {
+            beginAppSwitcher()
         }
     }
 
-    /// macOS does not report the app-switcher overlay as changed, so the Mac
-    /// only shows it after a forced non-incremental read of that region.
-    private func startAppSwitcherRefreshes() {
+    /// Clear the overview state without selecting anything (teardown and
+    /// backgrounding). Escape closes App Exposé on the Mac so it does not stay
+    /// open after the session goes away.
+    func endAppSwitcher() {
+        guard appSwitcherActive else { return }
+        appSwitcherActive = false
+        if phase == .streaming {
+            session?.keyEvent(down: true, keysym: Keysym.escape)
+            session?.keyEvent(down: false, keysym: Keysym.escape)
+        }
+        cancelAppSwitcherRefresh()
+    }
+
+    /// A tap on the remote screen selects a window in App Exposé (closing the
+    /// overview). Keep the toolbar state in sync and force a fresh read of
+    /// the app now coming forward.
+    @discardableResult
+    func noteRemoteTap() -> Bool {
+        guard appSwitcherActive else { return false }
+        appSwitcherActive = false
+        requestOverviewRefresh()
+        return true
+    }
+
+    /// App Exposé and the app-switching animation are WindowServer overlays
+    /// that the Mac does not report as incremental framebuffer changes. Force
+    /// a full-screen read now and another once the animation settles; the
+    /// Rust side coalesces requests so slow captures never build a backlog.
+    private func requestOverviewRefresh() {
+        guard phase == .streaming else { return }
+        session?.requestAppSwitcherRefresh()
         appSwitcherRefreshTask?.cancel()
         appSwitcherRefreshTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(160))
-                guard let self, !Task.isCancelled, self.appSwitcherActive else { break }
-                self.session?.requestAppSwitcherRefresh()
-            }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            self.session?.requestAppSwitcherRefresh()
         }
     }
 
     private func cancelAppSwitcherRefresh() {
         appSwitcherRefreshTask?.cancel()
         appSwitcherRefreshTask = nil
-    }
-
-    /// One-shot Command+Tab for accessibility activation.
-    func switchToPreviousApp() {
-        beginAppSwitcher()
-        endAppSwitcher()
     }
 
     /// Latch a modifier down (or release it) from the toolbar. A latched

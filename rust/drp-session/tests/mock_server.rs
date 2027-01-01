@@ -381,7 +381,7 @@ async fn apple_standard_mode_arms_auto_framebuffer_update() {
 }
 
 #[tokio::test]
-async fn app_switcher_refresh_requests_centered_band() {
+async fn app_switcher_refresh_requests_full_screen() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -412,8 +412,8 @@ async fn app_switcher_refresh_requests_centered_band() {
         assert_eq!(body[0], 0, "refresh is non-incremental");
         assert_eq!(
             &body[1..9],
-            &[0, 0, 0, 1, 0, 4, 0, 1],
-            "centered 40% band of a 4x4 framebuffer"
+            &[0, 0, 0, 0, 0, 4, 0, 4],
+            "full 4x4 framebuffer"
         );
     });
 

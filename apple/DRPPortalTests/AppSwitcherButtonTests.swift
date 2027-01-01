@@ -2,43 +2,36 @@
 import Testing
 @testable import DRP_Portal
 
-/// Press and release wiring of the `⌘⇥` toolbar control.
+/// Tap wiring of the `⌃↓` toolbar control.
 @MainActor
 struct AppSwitcherButtonTests {
-    @Test func touchDownOpensSwitcherAndTouchUpReleasesIt() async throws {
+    @Test func firstTapOpensAppExposeAndNextTapCycles() {
         let model = PortalSessionModel()
         let coordinator = AppSwitcherButton.Coordinator(model: model)
 
-        coordinator.touchDown()
+        coordinator.tapped()
         #expect(model.appSwitcherActive)
-        try await Task.sleep(for: .milliseconds(100))
-        coordinator.touchUp()
-        #expect(!model.appSwitcherActive)
-    }
 
-    @Test func quickTapHoldsCommandBrieflyThenReleases() async throws {
-        let model = PortalSessionModel()
-        let coordinator = AppSwitcherButton.Coordinator(model: model)
-
-        coordinator.touchDown()
-        coordinator.touchUp()
+        // Further taps keep App Exposé open and advance to the next app.
+        coordinator.tapped()
         #expect(model.appSwitcherActive)
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(!model.appSwitcherActive)
     }
 
     @Test func releaseImmediatelyEndsSwitcher() {
         let model = PortalSessionModel()
         let coordinator = AppSwitcherButton.Coordinator(model: model)
-        coordinator.touchDown()
+        coordinator.tapped()
         coordinator.releaseImmediately()
         #expect(!model.appSwitcherActive)
     }
 
-    @Test func touchUpWithoutTouchDownIsHarmless() {
+    @Test func tappingRemoteWindowEndsOverview() {
         let model = PortalSessionModel()
         let coordinator = AppSwitcherButton.Coordinator(model: model)
-        coordinator.touchUp()
+        coordinator.tapped()
+        #expect(model.appSwitcherActive)
+        #expect(model.noteRemoteTap())
         #expect(!model.appSwitcherActive)
+        #expect(!model.noteRemoteTap())
     }
 }

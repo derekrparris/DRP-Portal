@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use drp_protocol::auth::{AuthPreference, Credentials};
 use drp_protocol::framebuffer::TileUpdate;
@@ -414,6 +415,14 @@ fn tiles_from(fb: &mut drp_protocol::framebuffer::Framebuffer) -> Vec<TileUpdate
         .collect()
 }
 
+/// Ask the Mac for a fresh full-screen image of its app overview. Adaptive
+/// media gets an RTCP PLI instead: the overview is part of the video stream.
+async fn send_app_switcher_refresh(session: &mut Session) {
+    if let Err(e) = session.request_app_switcher_refresh().await {
+        log::debug!("app overview refresh failed: {e}");
+    }
+}
+
 async fn run_session(
     options: ConnectOptionsFfi,
     rx: Receiver<Command>,
@@ -468,6 +477,11 @@ async fn run_session(
     }
     let mut media: Option<drp_session::media_session::MediaSession> = None;
     let mut media_started = false;
+    // App-switcher refreshes are forced full-band reads on the Mac. Keep at
+    // most one in flight and remember one pending request so a held button
+    // cannot queue a backlog of captures behind a slow server.
+    let mut switcher_refresh_in_flight: Option<Instant> = None;
+    let mut switcher_refresh_queued = false;
 
     loop {
         // Drain queued commands without blocking the message loop.
@@ -522,9 +536,18 @@ async fn run_session(
                         }
                     }
                     Command::RefreshAppSwitcher => {
-                        let _ = session.request_app_switcher_refresh().await;
                         if let Some(m) = &media {
                             m.request_keyframe();
+                        } else {
+                            let retry = switcher_refresh_in_flight
+                                .is_some_and(|sent| sent.elapsed() > Duration::from_millis(400));
+                            if switcher_refresh_in_flight.is_some() && !retry {
+                                switcher_refresh_queued = true;
+                            } else {
+                                send_app_switcher_refresh(&mut session).await;
+                                switcher_refresh_in_flight = Some(Instant::now());
+                                switcher_refresh_queued = false;
+                            }
                         }
                     }
                     Command::FallbackToFramebuffer => {
@@ -599,6 +622,22 @@ async fn run_session(
                             state: SessionStateFfi::Closed,
                         });
                         return;
+                    }
+                }
+                // A framebuffer update usually answers the forced band read:
+                // allow the next queued app-switcher refresh to go out now.
+                if msg_type == drp_protocol::messages::s2c::FRAMEBUFFER_UPDATE
+                    && switcher_refresh_in_flight.is_some()
+                {
+                    switcher_refresh_in_flight = None;
+                    if switcher_refresh_queued {
+                        switcher_refresh_queued = false;
+                        if let Some(m) = &media {
+                            m.request_keyframe();
+                        } else {
+                            send_app_switcher_refresh(&mut session).await;
+                            switcher_refresh_in_flight = Some(Instant::now());
+                        }
                     }
                 }
             }

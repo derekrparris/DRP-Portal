@@ -132,8 +132,8 @@ struct SessionScreen: View {
         Int((model.viewport.scale * 100).rounded())
     }
 
-    /// Tap sends Command+Tab to switch to the previous app; holding repeats Tab
-    /// to cycle through the open apps and lifting releases Command to select.
+    /// Tap opens App Exposé (Control+Down); further taps send Tab to cycle the
+    /// open applications; tap a window on the remote screen to switch to it.
     private var appSwitcherButton: some View {
         AppSwitcherButton(model: model, isActive: model.appSwitcherActive)
     }

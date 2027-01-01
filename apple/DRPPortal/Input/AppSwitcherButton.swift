@@ -2,11 +2,11 @@
 import SwiftUI
 import UIKit
 
-/// The `⌘⇥` session-toolbar control.
+/// The `⌃↓` session-toolbar control.
 ///
-/// Pressing it opens macOS's app switcher (Command down + Tab), holding
-/// repeats Tab every 450 ms to cycle through open apps, and lifting releases
-/// Command to activate the selection. A quick tap switches to the previous app.
+/// Tap opens macOS's App Exposé (Control+Down). While it is open, each further
+/// tap sends Tab to cycle through the open applications' windows; tapping a
+/// window on the remote screen switches to that application.
 struct AppSwitcherButton: UIViewRepresentable {
     let model: PortalSessionModel
     let isActive: Bool
@@ -15,22 +15,17 @@ struct AppSwitcherButton: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIButton {
         let button = AppSwitcherUIButton(type: .system)
-        button.setTitle("⌘⇥", for: .normal)
+        button.setTitle("⌃↓", for: .normal)
         button.titleLabel?.font = .monospacedSystemFont(ofSize: 17, weight: .regular)
-        button.accessibilityLabel = "Switch apps"
-        button.accessibilityHint = "Tap to switch to the previous app; hold to cycle through open apps"
+        button.accessibilityLabel = "Show app windows"
+        button.accessibilityHint = "Tap to show all app windows; tap again to cycle apps, then tap the window you want"
         button.onAccessibilityActivate = { [weak coordinator = context.coordinator] in
-            coordinator?.switchAppsFromAccessibility()
+            coordinator?.tapped()
         }
         button.addTarget(
             context.coordinator,
-            action: #selector(Coordinator.touchDown),
-            for: .touchDown
-        )
-        button.addTarget(
-            context.coordinator,
-            action: #selector(Coordinator.touchUp),
-            for: [.touchUpInside, .touchUpOutside, .touchCancel]
+            action: #selector(Coordinator.tapped),
+            for: .touchUpInside
         )
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -59,68 +54,19 @@ struct AppSwitcherButton: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject {
-        /// Keep Command held briefly before releasing so the Mac registers the
-        /// chord rather than a burst of unrelated keys.
-        private static let minimumHold = Duration.milliseconds(75)
-        private static let cycleInterval = Duration.milliseconds(450)
-
         var model: PortalSessionModel
-        private var repeatTask: Task<Void, Never>?
-        private var releaseTask: Task<Void, Never>?
-        private var pressStart: ContinuousClock.Instant?
 
         init(model: PortalSessionModel) {
             self.model = model
         }
 
-        @objc func touchDown() {
-            releaseTask?.cancel()
-            releaseTask = nil
-            guard !model.appSwitcherActive else { return }
-            pressStart = .now
-            model.beginAppSwitcher()
-            repeatTask?.cancel()
-            repeatTask = Task { @MainActor in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: Self.cycleInterval)
-                    guard !Task.isCancelled, model.appSwitcherActive else { break }
-                    model.cycleAppSwitcher()
-                }
-            }
+        @objc func tapped() {
+            model.appSwitcherTapped()
         }
 
-        @objc func touchUp() {
-            repeatTask?.cancel()
-            repeatTask = nil
-            guard model.appSwitcherActive else { return }
-            let elapsed = pressStart.map { ContinuousClock.now - $0 } ?? Self.minimumHold
-            pressStart = nil
-            guard elapsed < Self.minimumHold else {
-                model.endAppSwitcher()
-                return
-            }
-            let remaining = Self.minimumHold - elapsed
-            releaseTask?.cancel()
-            releaseTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: remaining)
-                guard !Task.isCancelled, let self else { return }
-                self.model.endAppSwitcher()
-                self.releaseTask = nil
-            }
-        }
-
-        /// End the switcher immediately (view teardown).
+        /// Clear the overview state when the button goes away (view teardown).
         func releaseImmediately() {
-            repeatTask?.cancel()
-            repeatTask = nil
-            releaseTask?.cancel()
-            releaseTask = nil
             model.endAppSwitcher()
-        }
-
-        /// VoiceOver activation: one Command+Tab.
-        func switchAppsFromAccessibility() {
-            model.switchToPreviousApp()
         }
     }
 }

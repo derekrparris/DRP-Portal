@@ -1712,20 +1712,17 @@ impl Session {
         .await
     }
 
-    /// Force a fresh read of the centered band where macOS draws the
-    /// application switcher overlay. The Mac's incremental screen-change
-    /// reporting does not include that overlay when it appears, so a
-    /// non-incremental request is needed to show it.
+    /// Force a full-screen non-incremental read for macOS's app overview
+    /// (App Exposé / Mission Control). The Mac's incremental screen-change
+    /// reporting does not include those overlays, so a non-incremental
+    /// request is needed to show them.
     pub async fn request_app_switcher_refresh(&mut self) -> Result<(), SessionError> {
         let w = self.framebuffer.width();
         let h = self.framebuffer.height();
         if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
             return Ok(());
         }
-        let band_h = ((h * 40) / 100).max(1);
-        let y = (h - band_h) / 2;
-        self.request_region_refresh(0, y as u16, w as u16, band_h as u16)
-            .await
+        self.request_region_refresh(0, 0, w as u16, h as u16).await
     }
 
     /// Request an in-band resize of the (virtual) display in High Performance

@@ -34,13 +34,6 @@ struct RemoteInputView: UIViewRepresentable {
         twoTap.numberOfTouchesRequired = 2
         view.addGestureRecognizer(twoTap)
 
-        // Double tap = double click (click count 2 in the Apple input event).
-        let doubleTap = UITapGestureRecognizer(target: c, action: #selector(Coordinator.handleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.numberOfTouchesRequired = 1
-        view.addGestureRecognizer(doubleTap)
-        tap.require(toFail: doubleTap)
-
         let drag = UIPanGestureRecognizer(target: c, action: #selector(Coordinator.handleDrag(_:)))
         drag.minimumNumberOfTouches = 1
         drag.maximumNumberOfTouches = 1
@@ -66,6 +59,9 @@ struct RemoteInputView: UIViewRepresentable {
         weak var view: UIView?
         private var leftDown = false
         private var lastDragPoint: (x: UInt16, y: UInt16)?
+        private var lastTapAt: ContinuousClock.Instant?
+        private var lastTapPoint: CGPoint = .zero
+        private var tapCount: UInt8 = 0
         private var lastScroll: CGPoint = .zero
         private var lastRotation: CGFloat = 0
         private var pinchStartViewport: Viewport?
@@ -116,13 +112,31 @@ struct RemoteInputView: UIViewRepresentable {
         }
 
         @objc func handleTap(_ g: UITapGestureRecognizer) {
-            guard let (x, y) = remotePoint(g.location(in: view)) else { return }
-            let clicks = UInt8(min(max(g.numberOfTapsRequired, 1), 7))
-            model.sendPointerClick(buttons: 1, x: x, y: y, clicks: clicks)
-            model.sendPointerClick(buttons: 0, x: x, y: y, clicks: clicks)
+            let location = g.location(in: view)
+            guard let (x, y) = remotePoint(location) else { return }
+            // Send every tap immediately instead of waiting for a double-tap
+            // recognizer to fail (which delayed and merged quick clicks).
+            // Consecutive taps become click count 2..7 for High Performance;
+            // standard RFB just receives separate clicks.
+            let now = ContinuousClock.now
+            if let lastTapAt,
+               now - lastTapAt < .milliseconds(350),
+               abs(location.x - lastTapPoint.x) < 24,
+               abs(location.y - lastTapPoint.y) < 24
+            {
+                tapCount = min(tapCount &+ 1, 7)
+            } else {
+                tapCount = 1
+            }
+            lastTapAt = now
+            lastTapPoint = location
+            model.sendPointerClick(buttons: 1, x: x, y: y, clicks: tapCount)
+            model.sendPointerClick(buttons: 0, x: x, y: y, clicks: tapCount)
+            let selectedFromOverview = model.noteRemoteTap()
             // The protocol does not report remote text focus, so a left click is
             // the signal to bring the on-screen keyboard up when it is hidden.
-            if Settings.shared.showKeyboardOnTap {
+            // Choosing a window in App Exposé should not raise the keyboard.
+            if Settings.shared.showKeyboardOnTap && !selectedFromOverview {
                 model.showSoftwareKeyboard()
             }
         }
@@ -131,6 +145,7 @@ struct RemoteInputView: UIViewRepresentable {
             guard let (x, y) = remotePoint(g.location(in: view)) else { return }
             model.sendPointerClick(buttons: 4, x: x, y: y, clicks: 1) // right button
             model.sendPointerClick(buttons: 0, x: x, y: y, clicks: 1)
+            model.noteRemoteTap()
         }
 
         @objc func handleDrag(_ g: UIPanGestureRecognizer) {
@@ -141,6 +156,7 @@ struct RemoteInputView: UIViewRepresentable {
                 leftDown = true
                 lastDragPoint = (x, y)
                 model.sendPointer(buttons: 1, x: x, y: y)
+                model.noteRemoteTap()
             case .changed:
                 guard let (x, y) = point else { return }
                 lastDragPoint = (x, y)

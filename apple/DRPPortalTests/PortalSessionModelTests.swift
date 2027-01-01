@@ -114,17 +114,19 @@ struct PortalSessionModelTests {
         model.toggleStickyModifier(Keysym.superLeft)
         #expect(model.stickyModifiers.contains(Keysym.superLeft))
 
-        model.beginAppSwitcher()
+        model.appSwitcherTapped()
         #expect(model.appSwitcherActive)
         #expect(model.stickyModifiers.isEmpty)
 
-        model.cycleAppSwitcher()
+        model.appSwitcherTapped()
         #expect(model.appSwitcherActive)
 
         model.endAppSwitcher()
         #expect(!model.appSwitcherActive)
 
-        model.switchToPreviousApp()
+        model.beginAppSwitcher()
+        #expect(model.appSwitcherActive)
+        model.noteRemoteTap()
         #expect(!model.appSwitcherActive)
     }
 
