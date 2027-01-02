@@ -96,15 +96,28 @@ struct MouseAndScrollTests {
             height: 1000,
             supportsGestures: true
         )))
-        #expect(!model.pointerNearBottomEdge)
+        #expect(!model.toolbarHidden)
+        // Approaching the bottom edge auto-hides; moving away restores it.
         model.sendPointer(buttons: 0, x: 500, y: 950)
-        #expect(model.pointerNearBottomEdge)
-        model.pointerNearBottomEdgeOverride()
-        #expect(!model.pointerNearBottomEdge)
-        // Leaving the bottom edge re-arms auto-hide for the next approach.
+        #expect(model.toolbarHidden)
+        model.sendPointer(buttons: 0, x: 500, y: 400)
+        #expect(!model.toolbarHidden)
+        // Manual hide stays hidden regardless of cursor position until toggled.
+        model.toggleToolbarHidden()
+        #expect(model.toolbarHidden)
+        model.sendPointer(buttons: 0, x: 500, y: 950)
+        model.sendPointer(buttons: 0, x: 500, y: 400)
+        #expect(model.toolbarHidden)
+        model.toggleToolbarHidden()
+        #expect(!model.toolbarHidden)
+        // Tapping the handle while still near the edge shows it until the next approach.
+        model.sendPointer(buttons: 0, x: 500, y: 950)
+        #expect(model.toolbarHidden)
+        model.toggleToolbarHidden()
+        #expect(!model.toolbarHidden)
         model.sendPointer(buttons: 0, x: 500, y: 400)
         model.sendPointer(buttons: 0, x: 500, y: 960)
-        #expect(model.pointerNearBottomEdge)
+        #expect(model.toolbarHidden)
     }
 
     @Test func captureMousePointerSettingDefaultsOnAndPersists() {

@@ -41,10 +41,13 @@ final class PortalSessionModel {
     var pointerLocked = false
     /// True while a hardware mouse or trackpad is attached to the iPad.
     var hasHardwareMouse = false
-    /// True while the remote cursor is in the bottom strip of the Mac's
-    /// screen (where a hidden Dock appears); the session toolbar steps aside.
-    private(set) var pointerNearBottomEdge = false
-    private var pointerEdgePinnedVisible = false
+    /// True while the bottom session toolbar is collapsed to a small handle.
+    /// Set by the toolbar's hide button or automatically when the remote
+    /// cursor approaches the bottom edge of the Mac's screen.
+    var toolbarHidden = false
+    /// True when the current hide came from cursor proximity (so moving the
+    /// cursor away from the bottom edge restores the toolbar automatically).
+    private var toolbarAutoHidden = false
     /// Pointer-lock and `GCMouse` owner for this session (started by
     /// `RemoteInputView` once its view is on screen).
     @ObservationIgnored lazy var mouseCapture = MouseCaptureController(model: self)
@@ -403,19 +406,21 @@ final class PortalSessionModel {
     private func updatePointerEdgeState(y: Int) {
         let h = max(desktopHeight, 1)
         let near = y >= Int(Double(h) * 0.88)
-        if !near {
-            pointerEdgePinnedVisible = false
-        }
-        let effective = near && !pointerEdgePinnedVisible
-        if effective != pointerNearBottomEdge {
-            pointerNearBottomEdge = effective
+        if near {
+            if !toolbarHidden {
+                toolbarHidden = true
+                toolbarAutoHidden = true
+            }
+        } else if toolbarAutoHidden {
+            toolbarHidden = false
+            toolbarAutoHidden = false
         }
     }
 
-    /// Bring the toolbar back while the cursor is near the bottom edge.
-    func pointerNearBottomEdgeOverride() {
-        pointerEdgePinnedVisible = true
-        pointerNearBottomEdge = false
+    /// Hide or show the bottom toolbar from its button or the collapsed handle.
+    func toggleToolbarHidden() {
+        toolbarHidden.toggle()
+        toolbarAutoHidden = false
     }
 
     /// Release a locked mouse pointer (Escape, banner tap, or toolbar button).

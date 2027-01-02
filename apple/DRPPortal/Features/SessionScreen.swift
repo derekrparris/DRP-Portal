@@ -44,12 +44,11 @@ struct SessionScreen: View {
         // container's bottom safe area, not the keyboard region.
         .overlay(alignment: .bottom) {
             if model.phase == .streaming {
-                if model.pointerNearBottomEdge && !model.softwareKeyboardVisible {
-                    // The remote cursor is near the bottom of the Mac's screen
-                    // (e.g. revealing a hidden Dock): get out of its way and
-                    // offer a small handle to bring the toolbar back.
+                if model.toolbarHidden && !model.softwareKeyboardVisible {
+                    // Collapsed either manually or because the remote cursor
+                    // is near the bottom edge (revealing a hidden Dock).
                     Button {
-                        model.pointerNearBottomEdgeOverride()
+                        model.toggleToolbarHidden()
                     } label: {
                         Image(systemName: "chevron.up")
                             .font(.caption.weight(.semibold))
@@ -163,6 +162,11 @@ struct SessionScreen: View {
                 model.requestRefresh()
             } label: { Image(systemName: "arrow.clockwise") }
                 .accessibilityLabel("Refresh screen")
+            Button {
+                model.toggleToolbarHidden()
+            } label: { Image(systemName: "chevron.down") }
+                .accessibilityLabel("Hide toolbar")
+                .accessibilityHint("Collapses the toolbar to a small handle at the bottom")
             Button {
                 model.disconnect()
             } label: { Image(systemName: "xmark.circle.fill") }
