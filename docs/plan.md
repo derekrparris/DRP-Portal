@@ -285,6 +285,25 @@ and no longer discards pending tiles when it creates the texture, decoded HEVC
 frames hop to the main actor, media stalls fall back to the HP framebuffer
 without failing the session, and a 4 s watchdog calls the new
 `PortalSession.fallback_to_framebuffer()` when no HEVC frame decodes.
+**Done (2027-01-01):** precise scrolling and hardware mouse/trackpad support —
+Apple `0x17` kind 11 scroll-wheel builder and `Session::scroll_event` (phased
+continuous point deltas with sub-point/line remainder accumulation and held
+motionless `began` for touch/trackpad; unphased line-based notches for mouse
+wheels; RFB wheel-button fallback for non-Apple servers) exposed through FFI as
+`scroll_event`. Fixed two-finger touch scroll direction for natural scrolling.
+On Apple `003.889` (Standard and High Performance), pointer button masks are
+translated to Apple's button numbering (bit 1 right, bit 2 middle) and clicks
+use `0x10` EncryptedInputEvent under the content/login key whenever the server
+lists `0x10`. Mouse/trackpad input: hover moves the cursor, left/right/middle
+click and drag via `.indirectPointer` touches (never raising the software
+keyboard), Control-click right-clicks, wheel and two-finger trackpad scroll via
+dedicated `.discrete`/`.continuous` pan recognizers, and optional pointer lock
+(`prefersPointerLocked` via root-view-controller child anchor + `GCMouse`
+relative motion) so pushing to the bottom edge reveals the Mac's hidden Dock;
+Escape, the toolbar mouse button, or the banner releases back to the iPad
+pointer (and the iPad's Dock). The bottom toolbar steps aside when the remote
+cursor approaches the bottom edge. `UIApplicationSupportsIndirectInputEvents`
+enabled; Settings toggle for mouse capture.
 **Remaining:** external display, localization, export-compliance review,
 TestFlight.
 

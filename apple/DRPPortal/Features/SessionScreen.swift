@@ -44,7 +44,41 @@ struct SessionScreen: View {
         // container's bottom safe area, not the keyboard region.
         .overlay(alignment: .bottom) {
             if model.phase == .streaming {
-                toolbar
+                if model.pointerNearBottomEdge && !model.softwareKeyboardVisible {
+                    // The remote cursor is near the bottom of the Mac's screen
+                    // (e.g. revealing a hidden Dock): get out of its way and
+                    // offer a small handle to bring the toolbar back.
+                    Button {
+                        model.pointerNearBottomEdgeOverride()
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .padding(.bottom, 4)
+                    .accessibilityLabel("Show session toolbar")
+                } else {
+                    toolbar
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if model.phase == .streaming && model.pointerLocked {
+                HStack(spacing: 8) {
+                    Image(systemName: "computermouse.fill")
+                    Text("Mouse captured — press Esc or tap to release")
+                        .font(.caption)
+                    Button("Release") { model.releasePointerLock() }
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.65), in: Capsule())
+                .padding(.top, 4)
+                .transition(.opacity)
             }
         }
         .ignoresSafeArea(.container, edges: .bottom)
@@ -106,6 +140,18 @@ struct SessionScreen: View {
                 .accessibilityHint("Fits the remote screen to the view")
             }
             appSwitcherButton
+            if model.hasHardwareMouse || model.pointerLocked {
+                Button {
+                    model.toggleMouseCapture()
+                } label: {
+                    Image(systemName: model.pointerLocked ? "computermouse.fill" : "computermouse")
+                        .foregroundStyle(model.pointerLocked ? Color.accentColor : Color.primary)
+                }
+                .accessibilityLabel(model.pointerLocked ? "Release mouse pointer" : "Capture mouse pointer")
+                .accessibilityHint(model.pointerLocked
+                    ? "Returns to the iPad pointer so you can reach the iPad Dock"
+                    : "Locks the mouse to the Mac so you can reach the Mac's screen edges and hidden Dock")
+            }
             Button {
                 model.toggleSoftwareKeyboard()
             } label: {

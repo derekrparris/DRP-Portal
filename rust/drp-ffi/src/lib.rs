@@ -248,6 +248,14 @@ enum Command {
         x: u16,
         y: u16,
     },
+    Scroll {
+        dx: f64,
+        dy: f64,
+        x: u16,
+        y: u16,
+        phase: u32,
+        discrete: bool,
+    },
     CutText(String),
     Refresh,
     RefreshAppSwitcher,
@@ -337,6 +345,22 @@ impl PortalSession {
     /// Ignored when the server does not accept gesture events.
     pub fn look_up_event(&self, x: u16, y: u16) {
         let _ = self.commands.send(Command::LookUp { x, y });
+    }
+
+    /// Scroll the remote content by `(dx, dy)` at framebuffer position `(x, y)`.
+    /// Positive `dy` moves content down (scrolls up the page); positive `dx`
+    /// moves content right (scrolls left). `discrete == false` takes point
+    /// deltas with a scroll phase (`1` began, `2` changed, `4` ended,
+    /// `8` cancelled); `discrete == true` takes wheel-notch deltas.
+    pub fn scroll_event(&self, dx: f64, dy: f64, x: u16, y: u16, phase: u32, discrete: bool) {
+        let _ = self.commands.send(Command::Scroll {
+            dx,
+            dy,
+            x,
+            y,
+            phase,
+            discrete,
+        });
     }
 
     /// Request an in-band resize in High Performance mode.
@@ -522,6 +546,16 @@ async fn run_session(
                     }
                     Command::LookUp { x, y } => {
                         let _ = session.look_up_event(x, y).await;
+                    }
+                    Command::Scroll {
+                        dx,
+                        dy,
+                        x,
+                        y,
+                        phase,
+                        discrete,
+                    } => {
+                        let _ = session.scroll_event(dx, dy, x, y, phase, discrete).await;
                     }
                     Command::Resize { width, height } => {
                         let _ = session.request_resize(width, height).await;

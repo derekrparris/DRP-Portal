@@ -281,6 +281,18 @@ pub struct Session {
     /// pushing updates on its own (Apple 003.889 in both Standard and High
     /// Performance modes). While armed, no incremental `0x03` poll is needed.
     apple_auto_update: bool,
+    /// Sub-point scroll remainders for continuous precise scrolling, so slow
+    /// glides accumulate into whole points instead of vanishing.
+    scroll_remainder: (f64, f64),
+    /// Sub-line remainders (in points, 10 points per line) for the coarse line
+    /// deltas sent alongside precise point deltas.
+    scroll_line_remainder: (f64, f64),
+    /// True while a phased continuous scroll gesture is open on the Mac.
+    scroll_gesture_open: bool,
+    /// True when a scroll `began` was held back waiting for its first movement.
+    scroll_begin_held: bool,
+    /// Sub-notch remainders for discrete wheel scrolling.
+    wheel_remainder: (f64, f64),
 }
 
 impl Session {
@@ -323,6 +335,11 @@ impl Session {
             content_key: None,
             push_interval_us: apple::PUSH_INTERVAL_STANDARD_US,
             apple_auto_update: false,
+            scroll_remainder: (0.0, 0.0),
+            scroll_line_remainder: (0.0, 0.0),
+            scroll_gesture_open: false,
+            scroll_begin_held: false,
+            wheel_remainder: (0.0, 0.0),
         };
 
         let handshake_timeout = Duration::from_secs(20);
@@ -1605,15 +1622,67 @@ impl Session {
         self.write_all(&messages::key_event(down, keysym)).await
     }
 
+    /// True when the negotiated protocol is Apple's `003.889`, whose pointer
+    /// button mask numbers buttons the macOS way (bit 1 = right, bit 2 =
+    /// middle) instead of RFB's (bit 1 = middle, bit 2 = right).
+    fn uses_apple_button_order(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.protocol == ProtocolVersion::Apple3_889)
+    }
+
+    /// Translate an RFB button mask (bit 0 left, bit 1 middle, bit 2 right) to
+    /// the wire mask the server expects.
+    fn wire_button_mask(&self, buttons: u8) -> u8 {
+        if self.uses_apple_button_order() {
+            (buttons & !0x06) | ((buttons & 0x02) << 1) | ((buttons & 0x04) >> 1)
+        } else {
+            buttons
+        }
+    }
+
+    /// True when the server accepts Apple's `0x10` EncryptedInputEvent and we
+    /// hold the key it decrypts with (the record-layer content key in High
+    /// Performance, or the login wrap key on a Mac's Standard session).
+    fn supports_encrypted_input(&self) -> bool {
+        if self.content_key.is_none() {
+            return false;
+        }
+        if self.high_performance {
+            return true;
+        }
+        self.info.as_ref().is_some_and(|info| {
+            info.protocol == ProtocolVersion::Apple3_889
+                && info
+                    .server
+                    .supports_client_message(apple::c2s::ENCRYPTED_INPUT_EVENT)
+        })
+    }
+
+    /// True when the server takes Apple's `0x17` precise scroll-wheel message
+    /// (kind 11). Apple's viewer sends it only to a Mac whose command bitmap
+    /// lists `0x17` (or an Apple server that sent no bitmap); non-Apple RFB
+    /// servers get wheel-button events instead.
+    pub fn supports_precise_scroll(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| {
+            info.protocol == ProtocolVersion::Apple3_889
+                && (!info.server.is_apple_extended()
+                    || info
+                        .server
+                        .supports_client_message(apple::c2s::GESTURE_EVENT))
+        })
+    }
+
     pub async fn pointer_event(&mut self, buttons: u8, x: u16, y: u16) -> Result<(), SessionError> {
-        self.write_all(&messages::pointer_event(buttons, x, y))
-            .await
+        let mask = self.wire_button_mask(buttons);
+        self.write_all(&messages::pointer_event(mask, x, y)).await
     }
 
     /// Pointer event with an explicit click count, sent as Apple's `0x10`
-    /// EncryptedInputEvent when High Performance is active (so the Mac does
-    /// not chain clicks by its own double-click interval), otherwise a plain
-    /// RFB PointerEvent.
+    /// EncryptedInputEvent whenever the server accepts it (High Performance,
+    /// or a Mac's Standard session listing `0x10` in its command bitmap) so
+    /// the Mac does not chain clicks by its own double-click interval, and as
+    /// a plain RFB PointerEvent otherwise.
     pub async fn pointer_click_event(
         &mut self,
         buttons: u8,
@@ -1621,14 +1690,226 @@ impl Session {
         y: u16,
         clicks: u8,
     ) -> Result<(), SessionError> {
-        if self.high_performance {
+        if self.supports_encrypted_input() {
             if let Some(key) = self.content_key {
+                let mask = self.wire_button_mask(buttons);
                 return self
-                    .write_all(&apple::encrypted_pointer_event(&key, buttons, x, y, clicks))
+                    .write_all(&apple::encrypted_pointer_event(&key, mask, x, y, clicks))
                     .await;
             }
         }
         self.pointer_event(buttons, x, y).await
+    }
+
+    /// Scroll the remote content by `(dx, dy)` at framebuffer position `(x, y)`.
+    ///
+    /// `dx` and `dy` are content movement: positive `dy` moves content down
+    /// (scrolls toward the top of the page, like dragging a page down with
+    /// natural scrolling); positive `dx` moves content right (scrolls left).
+    ///
+    /// - `discrete == false` (touch two-finger drag, trackpad two-finger
+    ///   scroll): `dx`/`dy` are in points. On a Mac that takes `0x17`, sends
+    ///   phased continuous scroll-wheel events (phase `1` began, `2` changed,
+    ///   `4` ended, `8` cancelled); otherwise falls back to RFB wheel-button
+    ///   clicks (one per ~12 points of travel).
+    /// - `discrete == true` (mouse wheel): `dx`/`dy` are in wheel notches. On a
+    ///   Mac that takes `0x17`, sends unphased line-based scroll-wheel events
+    ///   (one line per notch, `flags = 0`) so the Mac applies its own line
+    ///   height and scroll speed; otherwise sends RFB wheel-button clicks.
+    pub async fn scroll_event(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        x: u16,
+        y: u16,
+        phase: u32,
+        discrete: bool,
+    ) -> Result<(), SessionError> {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        if self.supports_precise_scroll() {
+            if discrete {
+                self.end_open_scroll_gesture(x, y).await?;
+                let (nx, ny) = Self::take_whole(&mut self.wheel_remainder, dx, dy, 32.0);
+                if nx == 0 && ny == 0 {
+                    return Ok(());
+                }
+                let msg = apple::scroll_wheel_event(
+                    nx * 10,
+                    ny * 10,
+                    nx,
+                    ny,
+                    x,
+                    y,
+                    apple::scroll_phase::NONE,
+                    0,
+                );
+                self.write_all(&msg).await
+            } else {
+                self.precise_scroll_continuous(dx, dy, x, y, phase).await
+            }
+        } else {
+            self.rfb_wheel_fallback(dx, dy, x, y, discrete).await
+        }
+    }
+
+    async fn precise_scroll_continuous(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        x: u16,
+        y: u16,
+        phase: u32,
+    ) -> Result<(), SessionError> {
+        use apple::scroll_phase as sp;
+        let ending = phase == sp::ENDED || phase == sp::CANCELLED;
+        if phase == sp::BEGAN {
+            self.scroll_remainder = (0.0, 0.0);
+            self.scroll_line_remainder = (0.0, 0.0);
+        }
+
+        let (wx, wy) = Self::take_whole(&mut self.scroll_remainder, dx, dy, 512.0);
+        // Coarse line deltas (10 points per line) carry their own sub-line
+        // remainder so line-based readers stay proportional to point deltas.
+        self.scroll_line_remainder.0 += f64::from(wx);
+        self.scroll_line_remainder.1 += f64::from(wy);
+        let line_x = (self.scroll_line_remainder.0 / 10.0).trunc() as i32;
+        let line_y = (self.scroll_line_remainder.1 / 10.0).trunc() as i32;
+        self.scroll_line_remainder.0 -= f64::from(line_x) * 10.0;
+        self.scroll_line_remainder.1 -= f64::from(line_y) * 10.0;
+
+        let moves = wx != 0 || wy != 0;
+        let mut out_phase = phase;
+        if phase == sp::BEGAN && !moves {
+            // Apps take a gesture's direction from its first event: hold a
+            // motionless began until the first movement arrives.
+            self.scroll_begin_held = true;
+            return Ok(());
+        }
+        if phase == sp::CHANGED && self.scroll_begin_held {
+            if !moves {
+                return Ok(());
+            }
+            self.scroll_begin_held = false;
+            out_phase = sp::BEGAN;
+        } else if phase == sp::CHANGED && !self.scroll_gesture_open {
+            // Callers that stream deltas without an explicit began still get
+            // a well-formed gesture opened on their first movement.
+            if !moves {
+                return Ok(());
+            }
+            out_phase = sp::BEGAN;
+        }
+        if ending && (self.scroll_begin_held || !self.scroll_gesture_open) {
+            // Touched and lifted without moving: nothing was scrolled.
+            self.scroll_begin_held = false;
+            self.scroll_gesture_open = false;
+            self.scroll_remainder = (0.0, 0.0);
+            self.scroll_line_remainder = (0.0, 0.0);
+            return Ok(());
+        }
+
+        if out_phase == sp::BEGAN {
+            self.scroll_gesture_open = true;
+        } else if ending {
+            self.scroll_gesture_open = false;
+            self.scroll_remainder = (0.0, 0.0);
+            self.scroll_line_remainder = (0.0, 0.0);
+        }
+
+        if !moves && !ending {
+            return Ok(());
+        }
+        let msg = apple::scroll_wheel_event(
+            wx,
+            wy,
+            line_x,
+            line_y,
+            x,
+            y,
+            out_phase,
+            apple::scroll_flags::CONTINUOUS,
+        );
+        self.write_all(&msg).await
+    }
+
+    async fn end_open_scroll_gesture(&mut self, x: u16, y: u16) -> Result<(), SessionError> {
+        self.scroll_begin_held = false;
+        self.scroll_remainder = (0.0, 0.0);
+        self.scroll_line_remainder = (0.0, 0.0);
+        if self.scroll_gesture_open {
+            self.scroll_gesture_open = false;
+            let msg = apple::scroll_wheel_event(
+                0,
+                0,
+                0,
+                0,
+                x,
+                y,
+                apple::scroll_phase::ENDED,
+                apple::scroll_flags::CONTINUOUS,
+            );
+            self.write_all(&msg).await?;
+        }
+        Ok(())
+    }
+
+    async fn rfb_wheel_fallback(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        x: u16,
+        y: u16,
+        discrete: bool,
+    ) -> Result<(), SessionError> {
+        // RFB wheel buttons are single notches; convert content movement to
+        // wheel directions: content moving down = wheel up (0x08), content
+        // moving right = wheel left (0x20).
+        let (nx, ny) = if discrete {
+            Self::take_whole(&mut self.wheel_remainder, dx, dy, 32.0)
+        } else {
+            // One wheel click per 12 points of finger travel.
+            let scale = 1.0 / 12.0;
+            Self::take_whole(&mut self.scroll_remainder, dx * scale, dy * scale, 16.0)
+        };
+        if nx != 0 {
+            let button: u8 = if nx > 0 { 0x20 } else { 0x40 };
+            for _ in 0..nx.abs() {
+                self.pointer_event(button, x, y).await?;
+                self.pointer_event(0, x, y).await?;
+            }
+        }
+        if ny != 0 {
+            let button: u8 = if ny > 0 { 0x08 } else { 0x10 };
+            for _ in 0..ny.abs() {
+                self.pointer_event(button, x, y).await?;
+                self.pointer_event(0, x, y).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulate fractional deltas and take the whole units out, capped at
+    /// `±max` per axis so a single flick cannot flood the uplink. A direction
+    /// reversal drops the old direction's remainder.
+    fn take_whole(rem: &mut (f64, f64), dx: f64, dy: f64, max: f64) -> (i32, i32) {
+        fn axis(r: &mut f64, add: f64, max: f64) -> i32 {
+            if add == 0.0 || !add.is_finite() {
+                return 0;
+            }
+            if r.signum() != add.signum() {
+                *r = 0.0;
+            }
+            *r += add;
+            let whole = r.trunc();
+            if whole.abs() >= max {
+                *r = 0.0;
+                return (whole.signum() * max) as i32;
+            }
+            *r -= whole;
+            whole as i32
+        }
+        (axis(&mut rem.0, dx, max), axis(&mut rem.1, dy, max))
     }
 
     /// Apple `0x17` GestureEvent kind 3 (Magnify / pinch): `by` is the

@@ -36,6 +36,18 @@ final class PortalSessionModel {
     var softwareKeyboardVisible = false
     /// True while the app switcher is open (Command held down) from the toolbar.
     private(set) var appSwitcherActive = false
+    /// True while the iPad pointer is locked to this session (relative mouse
+    /// input via `GCMouse`; the iPad's own pointer and Dock are out of the way).
+    var pointerLocked = false
+    /// True while a hardware mouse or trackpad is attached to the iPad.
+    var hasHardwareMouse = false
+    /// True while the remote cursor is in the bottom strip of the Mac's
+    /// screen (where a hidden Dock appears); the session toolbar steps aside.
+    private(set) var pointerNearBottomEdge = false
+    private var pointerEdgePinnedVisible = false
+    /// Pointer-lock and `GCMouse` owner for this session (started by
+    /// `RemoteInputView` once its view is on screen).
+    @ObservationIgnored lazy var mouseCapture = MouseCaptureController(model: self)
     /// Size of the remote framebuffer in pixels, for viewport geometry.
     var contentSize: CGSize {
         CGSize(width: max(desktopWidth, 1), height: max(desktopHeight, 1))
@@ -94,6 +106,7 @@ final class PortalSessionModel {
         supportsGestures = false
         viewport = Viewport()
         softwareKeyboardVisible = false
+        pointerLocked = false
         videoFramesDecoded = 0
         videoAccessUnits = 0
         audioFrames = 0
@@ -153,6 +166,7 @@ final class PortalSessionModel {
 
     func disconnect() {
         connectionID &+= 1
+        mouseCapture.stop()
         releaseStickyModifiers()
         endAppSwitcher()
         cancelAppSwitcherRefresh()
@@ -164,6 +178,7 @@ final class PortalSessionModel {
         releaseMedia()
         viewport = Viewport()
         softwareKeyboardVisible = false
+        pointerLocked = false
         needsReconnect = false
         phase = .closed
     }
@@ -174,6 +189,7 @@ final class PortalSessionModel {
     func suspendForBackground() {
         guard phase == .streaming || phase == .connecting else { return }
         connectionID &+= 1
+        mouseCapture.stop()
         releaseStickyModifiers()
         endAppSwitcher()
         cancelAppSwitcherRefresh()
@@ -185,6 +201,7 @@ final class PortalSessionModel {
         releaseMedia()
         viewport = Viewport()
         softwareKeyboardVisible = false
+        pointerLocked = false
         needsReconnect = true
         phase = .idle
     }
@@ -227,6 +244,11 @@ final class PortalSessionModel {
     /// Toggle the on-screen keyboard from the session toolbar.
     func toggleSoftwareKeyboard() {
         softwareKeyboardVisible.toggle()
+    }
+
+    /// Toggle mouse pointer capture (pointer lock) from the session toolbar.
+    func toggleMouseCapture() {
+        mouseCapture.toggleCapture()
     }
 
     /// Watches the first seconds of a High Performance adaptive-media session:
@@ -374,15 +396,68 @@ final class PortalSessionModel {
     func sendPointer(buttons: UInt8, x: UInt16, y: UInt16) {
         pointerX = Int(x)
         pointerY = Int(y)
+        updatePointerEdgeState(y: Int(y))
         session?.pointerEvent(buttons: buttons, x: x, y: y)
     }
 
-    /// Pointer event with an explicit click count (Apple 0x10 in High
-    /// Performance mode so the Mac does not chain clicks itself).
+    private func updatePointerEdgeState(y: Int) {
+        let h = max(desktopHeight, 1)
+        let near = y >= Int(Double(h) * 0.88)
+        if !near {
+            pointerEdgePinnedVisible = false
+        }
+        let effective = near && !pointerEdgePinnedVisible
+        if effective != pointerNearBottomEdge {
+            pointerNearBottomEdge = effective
+        }
+    }
+
+    /// Bring the toolbar back while the cursor is near the bottom edge.
+    func pointerNearBottomEdgeOverride() {
+        pointerEdgePinnedVisible = true
+        pointerNearBottomEdge = false
+    }
+
+    /// Release a locked mouse pointer (Escape, banner tap, or toolbar button).
+    func releasePointerLock() {
+        mouseCapture.releaseCapture()
+        pointerLocked = false
+    }
+
+    /// Pointer event with an explicit click count (Apple 0x10 when the server
+    /// accepts it so the Mac does not chain clicks itself, RFB PointerEvent
+    /// otherwise).
     func sendPointerClick(buttons: UInt8, x: UInt16, y: UInt16, clicks: UInt8) {
         pointerX = Int(x)
         pointerY = Int(y)
+        updatePointerEdgeState(y: Int(y))
         session?.pointerClickEvent(buttons: buttons, x: x, y: y, clicks: clicks)
+    }
+
+    /// Move the pointer to `(x, y)` with no buttons held (hover).
+    func sendPointerMove(x: UInt16, y: UInt16) {
+        sendPointer(buttons: 0, x: x, y: y)
+    }
+
+    /// Click a button once at `(x, y)`: move there first with no button held,
+    /// press with click count, then release. Moving first ensures the Mac's
+    /// cursor is over the target before the press lands.
+    func sendClick(buttons: UInt8, x: UInt16, y: UInt16, clicks: UInt8 = 1) {
+        sendPointer(buttons: 0, x: x, y: y)
+        sendPointerClick(buttons: buttons, x: x, y: y, clicks: clicks)
+        sendPointerClick(buttons: 0, x: x, y: y, clicks: clicks)
+        if buttons == 4 {
+            noteRemoteTap()
+        }
+    }
+
+    /// Scroll the remote content by `(dx, dy)` at `(x, y)`. Positive `dy`
+    /// moves content down (scrolls up the page); positive `dx` moves content
+    /// right (scrolls left). `phase` is the IOHID/CGScrollPhase value for
+    /// continuous scrolls (`1` began, `2` changed, `4` ended, `8` cancelled);
+    /// `discrete` marks mouse-wheel notches (in notches, not points).
+    func sendScroll(dx: Double, dy: Double, x: UInt16, y: UInt16, phase: UInt32, discrete: Bool) {
+        session?.scrollEvent(dx: dx, dy: dy, x: x, y: y, phase: phase, discrete: discrete)
     }
 
     /// Apple `0x17` Magnify (pinch) event; `by` is the magnification delta
@@ -455,6 +530,7 @@ final class PortalSessionModel {
                 // the failure on screen instead of replacing it with the
                 // generic "Session ended" view.
                 softwareKeyboardVisible = false
+                pointerLocked = false
                 mediaFallbackTask?.cancel()
                 mediaFallbackTask = nil
                 endAppSwitcher()
@@ -475,6 +551,10 @@ final class PortalSessionModel {
             desktopName = info.desktopName
             desktopWidth = Int(info.width)
             desktopHeight = Int(info.height)
+            if pointerX == 0 && pointerY == 0 {
+                pointerX = Int(info.width) / 2
+                pointerY = Int(info.height) / 2
+            }
             authMethod = info.authMethod
             supportsGestures = info.supportsGestures
             Self.log.info(
@@ -520,6 +600,7 @@ final class PortalSessionModel {
         case .error(let message):
             lastError = message
             softwareKeyboardVisible = false
+            pointerLocked = false
             mediaFallbackTask?.cancel()
             mediaFallbackTask = nil
             endAppSwitcher()

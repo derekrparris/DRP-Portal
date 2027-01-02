@@ -62,6 +62,22 @@ pub mod gesture_phase {
 /// The `mask` field Apple's viewer sends with phase-carrying gesture events.
 pub const GESTURE_MASK_DEFAULT: u64 = 4;
 
+/// `0x17` kind 11 scroll-wheel phase values (`CGScrollPhase`, field 99).
+pub mod scroll_phase {
+    pub const NONE: u32 = 0;
+    pub const BEGAN: u32 = 1;
+    pub const CHANGED: u32 = 2;
+    pub const ENDED: u32 = 4;
+    pub const CANCELLED: u32 = 8;
+}
+
+/// `0x17` kind 11 scroll-wheel flag bits (mapped to `CGEvent` fields by the Mac).
+pub mod scroll_flags {
+    /// `kCGScrollWheelEventIsContinuous` (field 88): deltas are precise point
+    /// distances rather than line-based wheel notches.
+    pub const CONTINUOUS: u32 = 1 << 1;
+}
+
 /// `0x21` ViewerInfo capability bitmap bits (MSB-first in the 32-byte bitmap).
 ///
 /// The only bit `screensharingd` queries is bit 20 ("observe-only mode
@@ -494,6 +510,47 @@ pub fn look_up_event(x: u16, y: u16) -> Vec<u8> {
     gesture_event(1, gesture_kind::LOOK_UP, fields.as_slice())
 }
 
+/// `0x17` ScrollWheel event (kind 11, version 1): a scroll by a distance on both
+/// axes, which the RFB pointer-mask wheel bits cannot express on a Mac.
+///
+/// Wire form (58 bytes):
+/// `17 00 || u16 54 || u16 version=1 || u16 kind=11 || i16[3] line deltas ||
+/// i32[3] 16.16 line deltas || i32[3] point deltas || u32 scroll phase ||
+/// u32 momentum phase || u32 scroll count || u32 flags || u16 x || u16 y`.
+///
+/// Each axis triple is `[horizontal, vertical, third]`. Signs follow the Mac's
+/// `CGEvent` scroll convention: positive horizontal moves content right
+/// (scrolls left), positive vertical moves content down (scrolls up).
+/// `flags` is `scroll_flags::CONTINUOUS` for precise point deltas and `0` for
+/// line-based wheel notches.
+#[allow(clippy::too_many_arguments)]
+pub fn scroll_wheel_event(
+    point_dx: i32,
+    point_dy: i32,
+    line_dx: i32,
+    line_dy: i32,
+    x: u16,
+    y: u16,
+    phase: u32,
+    flags: u32,
+) -> Vec<u8> {
+    let mut fields = Writer::with_capacity(50);
+    for v in [line_dx, line_dy, 0] {
+        let clamped = v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        fields.u16(clamped as u16);
+    }
+    for v in [line_dx, line_dy, 0] {
+        let fixed = (i64::from(v) * 65536).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        fields.i32(fixed);
+    }
+    for v in [point_dx, point_dy, 0] {
+        fields.i32(v);
+    }
+    fields.u32(phase).u32(0).u32(0).u32(flags);
+    fields.u16(x).u16(y);
+    gesture_event(1, gesture_kind::SCROLL_WHEEL, fields.as_slice())
+}
+
 /// Build a `0x10` EncryptedInputEvent carrying a pointer button event with a
 /// click count.
 ///
@@ -873,5 +930,53 @@ mod tests {
                 0x17, 0x00, 0x00, 8, 0x00, 1, 0x00, 7, 0x12, 0x34, 0x56, 0x78
             ]
         );
+    }
+
+    #[test]
+    fn scroll_wheel_event_layout_and_signs() {
+        // Content moves right 40 and down 25 -> wire [horizontal, vertical, 0] = [40, 25, 0].
+        let msg = scroll_wheel_event(
+            40,
+            25,
+            4,
+            2,
+            0x0190,
+            0x012c,
+            scroll_phase::BEGAN,
+            scroll_flags::CONTINUOUS,
+        );
+        assert_eq!(msg.len(), 58);
+        assert_eq!(&msg[0..8], &[0x17, 0x00, 0x00, 54, 0x00, 1, 0x00, 11]);
+        // i16 line deltas: [4, 2, 0]
+        assert_eq!(&msg[8..14], &[0x00, 0x04, 0x00, 0x02, 0x00, 0x00]);
+        // i32 16.16 fixed line deltas: [4.0, 2.0, 0]
+        assert_eq!(
+            &msg[14..26],
+            &[
+                0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            ]
+        );
+        // i32 point deltas: [40, 25, 0]
+        assert_eq!(
+            &msg[26..38],
+            &[
+                0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00
+            ]
+        );
+        // phase = 1, momentum = 0, count = 0, flags = 2
+        assert_eq!(
+            &msg[38..54],
+            &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        );
+        // x = 0x0190, y = 0x012c
+        assert_eq!(&msg[54..58], &[0x01, 0x90, 0x01, 0x2c]);
+
+        // Negative vertical delta (content moves up / scroll down) and fractional fixed point.
+        let up = scroll_wheel_event(0, -25, 0, -2, 10, 20, scroll_phase::NONE, 0);
+        assert_eq!(&up[26..30], &[0, 0, 0, 0]);
+        assert_eq!(&up[30..34], &(-25i32).to_be_bytes());
+        assert_eq!(&up[18..22], &((-2i64 * 65536) as i32).to_be_bytes());
+        assert_eq!(&up[38..42], &0u32.to_be_bytes());
+        assert_eq!(&up[50..54], &0u32.to_be_bytes());
     }
 }

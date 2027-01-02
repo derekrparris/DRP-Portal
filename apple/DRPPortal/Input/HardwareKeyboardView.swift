@@ -75,6 +75,12 @@ struct HardwareKeyboardView: UIViewRepresentable {
         func handle(_ press: UIPress, down: Bool) -> Bool {
             guard let key = press.key else { return false }
             let usage = key.keyCode.rawValue
+            // Escape releases a locked mouse pointer locally (like iPadOS's
+            // own pointer lock) instead of being sent to the Mac.
+            if usage == 0x29, model.pointerLocked {
+                if down { model.releasePointerLock() }
+                return true
+            }
             guard let keysym = Keysym.forHIDUsage(usage) else { return false }
 
             // A modifier press carries no characters; send it directly and let

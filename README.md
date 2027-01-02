@@ -30,7 +30,15 @@ remote screen and toggles from the session toolbar, a hold-to-cycle `⌘⇥` app
 switcher in the session toolbar, background teardown with foreground reconnect,
 pinch-to-zoom and two-finger pan of the remote screen (with pointer and cursor
 mapped through the same viewport), Apple `0x17` gesture events (rotate → Rotate,
-three-finger tap → Look Up), and the app's privacy manifest. See
+three-finger tap → Look Up), and the app's privacy manifest. Precise scrolling
+uses Apple's `0x17` kind 11 scroll-wheel events on Macs (phased continuous
+point deltas for touch/trackpad, line-based notches for mouse wheels, RFB wheel
+buttons on non-Apple servers). Hardware mouse and trackpad input supports hover,
+left/right/middle click and drag (without raising the software keyboard),
+Control-click for right-click, wheel and two-finger scrolling, and optional
+pointer lock (`prefersPointerLocked` + `GCMouse` relative motion) so mousing to
+the bottom edge reaches the Mac's hidden Dock — Escape or the toolbar mouse
+button releases back to the iPad pointer (and the iPad's Dock). See
 [`docs/plan.md`](docs/plan.md).
 
 ## What it will do

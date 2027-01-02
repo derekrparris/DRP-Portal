@@ -16,10 +16,11 @@ struct SettingsView: View {
                 Section {
                     Toggle("Natural scrolling", isOn: $settings.naturalScrolling)
                     Toggle("Show keyboard on tap", isOn: $settings.showKeyboardOnTap)
+                    Toggle("Capture mouse pointer", isOn: $settings.captureMousePointer)
                 } header: {
                     Text("Input")
                 } footer: {
-                    Text("Tapping the remote screen shows the on-screen keyboard; the keyboard button in the session toolbar shows or hides it at any time. Pinch to zoom the view; drag with two fingers while zoomed to pan. In High Performance sessions: rotate to turn and tap with three fingers to Look Up.")
+                    Text("Tapping the remote screen with a finger shows the on-screen keyboard; the keyboard button in the session toolbar shows or hides it at any time. Pinch to zoom the view; drag with two fingers while zoomed to pan. With a mouse or trackpad, move to point, click to select, right-click (or Control-click) for context menus, and scroll with the wheel or two fingers. Capture mouse pointer locks the mouse to the Mac so pushing to the bottom edge reveals the Mac's hidden Dock; press Escape or tap the toolbar mouse button to get the iPad pointer (and iPad Dock) back. In High Performance sessions: rotate to turn and tap with three fingers to Look Up.")
                 }
 
                 Section("Tailscale") {

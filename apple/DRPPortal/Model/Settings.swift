@@ -14,6 +14,7 @@ final class Settings {
     private enum Key {
         static let naturalScrolling = "settings.naturalScrolling"
         static let showKeyboardOnTap = "settings.showKeyboardOnTap"
+        static let captureMousePointer = "settings.captureMousePointer"
     }
 
     private let defaults: UserDefaults
@@ -30,6 +31,14 @@ final class Settings {
         didSet { defaults.set(showKeyboardOnTap, forKey: Key.showKeyboardOnTap) }
     }
 
+    /// When a mouse or trackpad is connected during a session, lock the iPad
+    /// pointer to the session so relative mouse movement drives the Mac's
+    /// cursor (and mousing to the bottom edge reveals the Mac's hidden Dock).
+    /// Press Escape or tap the toolbar mouse button to release it.
+    var captureMousePointer: Bool {
+        didSet { defaults.set(captureMousePointer, forKey: Key.captureMousePointer) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         // `bool(forKey:)` is false for an absent key, so default to true when
@@ -43,6 +52,11 @@ final class Settings {
             self.showKeyboardOnTap = true
         } else {
             self.showKeyboardOnTap = defaults.bool(forKey: Key.showKeyboardOnTap)
+        }
+        if defaults.object(forKey: Key.captureMousePointer) == nil {
+            self.captureMousePointer = true
+        } else {
+            self.captureMousePointer = defaults.bool(forKey: Key.captureMousePointer)
         }
     }
 }
